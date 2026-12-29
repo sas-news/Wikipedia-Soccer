@@ -86,28 +86,46 @@ function distancesFromSeeds(goal: number | undefined, seeds: number[]): Uint8Arr
   return dist;
 }
 
-export async function getHint(fromRaw: string, goalRaw: string): Promise<Hint> {
-  const [from, goal] = await Promise.all([getArticle(fromRaw), getArticle(goalRaw)]);
-  // Wikipedia に問い合わせできないときは、手元のリンク網だけで答える
-  const live = await getLinks(from.title).catch(() => null);
-  const fromId = idOf.get(from.title);
-  const links = live ?? (fromId === undefined ? [] : graph.out[fromId].map((i) => graph.titles[i]));
-  const back = new Set(await getBacklinks(goal.title).catch(() => [] as string[]));
+interface Reach {
+  title: string;
+  id: number | undefined;
+  /** ゴールの1手前の記事（番号） */
+  seeds: number[];
+  dist: Uint8Array;
+  /** その記事からゴールまでの最短手数。リンク網の外で分からなければ 255 */
+  left: (title: string) => number;
+}
 
-  const goalId = idOf.get(goal.title);
-  const seeds = new Set<number>(goalId === undefined ? [] : inn[goalId]);
+/** 手元のリンク網と、いまのWikipediaの被リンクを合わせて、ゴールまでの遠さを調べる */
+async function reachOf(goalRaw: string): Promise<Reach> {
+  const known = idOf.has(goalRaw);
+  const title = known ? goalRaw : (await getArticle(goalRaw)).title;
+  const id = idOf.get(title);
+  const back = new Set(await getBacklinks(title).catch(() => [] as string[]));
+  const seedSet = new Set<number>(id === undefined ? [] : inn[id]);
   for (const t of back) {
     const i = idOf.get(t);
-    if (i !== undefined && i !== goalId) seeds.add(i);
+    if (i !== undefined && i !== id) seedSet.add(i);
   }
-  const dist = distancesFromSeeds(goalId, [...seeds]);
-  const fame = (t: string) => { const i = idOf.get(t); return i === undefined ? 0 : inn[i].length; };
+  const seeds = [...seedSet];
+  const dist = distancesFromSeeds(id, seeds);
   const left = (t: string) => {
-    if (t === goal.title) return 0;
+    if (t === title) return 0;
     const i = idOf.get(t);
     if (i !== undefined && dist[i] !== 255) return dist[i];
     return back.has(t) ? 1 : 255;
   };
+  return { title, id, seeds, dist, left };
+}
+
+export async function getHint(fromRaw: string, goalRaw: string): Promise<Hint> {
+  const [from, goal, reach] = await Promise.all([getArticle(fromRaw), getArticle(goalRaw), reachOf(goalRaw)]);
+  // Wikipedia に問い合わせできないときは、手元のリンク網だけで答える
+  const live = await getLinks(from.title).catch(() => null);
+  const fromId = idOf.get(from.title);
+  const links = live ?? (fromId === undefined ? [] : graph.out[fromId].map((i) => graph.titles[i]));
+  const { seeds, left } = reach;
+  const fame = (t: string) => { const i = idOf.get(t); return i === undefined ? 0 : inn[i].length; };
 
   const best = links.filter((t) => t !== from.title)
     .map((title) => ({ title, left: left(title) }))
@@ -155,16 +173,7 @@ const startIds = [...new Set(LEVELS.flatMap((l) => file.levels[l].map((m) => m[0
 
 /** 自由入力のゴール用: 両者からの距離がなるべく同じになるスタート記事を選ぶ */
 export async function pickStart(aRaw: string, bRaw: string): Promise<string | undefined> {
-  const [a, b] = await Promise.all([aRaw, bRaw].map(async (raw) => {
-    const title = (await getArticle(raw)).title;
-    const id = idOf.get(title);
-    const seeds = new Set<number>(id === undefined ? [] : inn[id]);
-    for (const t of await getBacklinks(title).catch(() => [] as string[])) {
-      const i = idOf.get(t);
-      if (i !== undefined && i !== id) seeds.add(i);
-    }
-    return { id, dist: distancesFromSeeds(id, [...seeds]) };
-  }));
+  const [a, b] = await Promise.all([reachOf(aRaw), reachOf(bRaw)]);
   const ok = startIds.filter((s) => s !== a.id && s !== b.id && a.dist[s] !== 255 && b.dist[s] !== 255);
   if (!ok.length) return undefined;
   // 差が小さいものを優先し、同じ差なら3手前後を選ぶ
@@ -189,4 +198,34 @@ export function getRoute(from: string, goal: string): string[] | null {
     path.push(next.reduce((x, y) => (inn[y].length > inn[x].length ? y : x)));
   }
   return path.map((i) => graph.titles[i]);
+}
+
+/** 通ったページそれぞれについて [P1のゴール, P2のゴール] までの最短手数を返す。分からなければ null */
+export async function traceMatch(pages: string[], goals: [string, string]): Promise<Array<[number | null, number | null]>> {
+  const reach = await Promise.all(goals.map(reachOf));
+  const names = new Map<string, string>();
+  const outside: string[] = [];
+  for (const p of new Set(pages)) {
+    if (idOf.has(p)) names.set(p, p);
+    else outside.push(p);
+  }
+  // リンク網の外のページだけ問い合わせる。長い試合でも通信が増えすぎないよう上限を設ける
+  const links = new Map<string, string[]>();
+  const queue = outside.slice(0, 40);
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let p = queue.shift(); p !== undefined; p = queue.shift()) {
+      const name = await getArticle(p).then((a) => a.title, () => p as string);
+      names.set(p, name);
+      if (!idOf.has(name)) links.set(name, await getLinks(name).catch(() => []));
+    }
+  }));
+  const rows = pages.map((p) => {
+    const name = names.get(p) ?? p;
+    return reach.map((r) => Math.min(r.left(name), ...(links.get(name) ?? []).map((l) => r.left(l) + 1), 255));
+  });
+  // 実際に踏めた移動は「1手で行ける」証拠なので、次のページの手数+1を超えないようにそろえる
+  for (let i = rows.length - 2; i >= 0; i--) {
+    for (const k of [0, 1]) rows[i][k] = Math.min(rows[i][k], rows[i + 1][k] + 1);
+  }
+  return rows.map(([a, b]) => [a < 255 ? a : null, b < 255 ? b : null]);
 }

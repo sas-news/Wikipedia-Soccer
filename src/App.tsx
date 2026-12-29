@@ -7,6 +7,7 @@ import HomeScreen from './components/HomeScreen';
 import Handoff from './components/Handoff';
 import GoalCard from './components/GoalCard';
 import HintPanel from './components/HintPanel';
+import MatchTrace from './components/MatchTrace';
 import BackButton from './components/BackButton';
 import SharedResultView from './components/SharedResult';
 import { encodeResult, decodeResult, shareCodeToUrl, isSharedResult, type SharedResult } from './shared/result';
@@ -1606,16 +1607,7 @@ export default function App() {
                      <span>{record.p2Target} {record.winner === 2 && '🏆'}</span>
                    </div>
                  </div>
-                 <div className="text-sm bg-gray-50 p-4 rounded-lg overflow-x-auto whitespace-nowrap">
-                   {record.history.map((entry, i) => (
-                     <span key={i} className={`font-bold ${entry.player === 1 ? 'text-red-500' : 'text-blue-500'}`}>
-                       <a href={`https://ja.wikipedia.org/wiki/${encodeURIComponent(entry.title)}`} target="_blank" rel="noopener noreferrer" className="hover:underline">
-                         {entry.title}
-                       </a>
-                       {i < record.history.length - 1 && <span className="text-gray-400 mx-2">→</span>}
-                     </span>
-                   ))}
-                 </div>
+                 <PastTrace record={record} />
                </div>
              ))
           )}
@@ -1978,27 +1970,10 @@ emitStateUpdate({
               </div>
             </div>
             
+            {winner && globalHistory[0] && <MatchTrace history={globalHistory} goals={[p1Target, p2Target]} winner={winner} />}
+
             {globalHistory[0] && <ShortRoutes start={globalHistory[0].title} goals={[p1Target, p2Target]} />}
 
-            <div className="text-left text-sm text-gray-500 bg-gray-50 p-4 rounded-lg break-words max-h-40 overflow-y-auto">
-              <p className="font-bold mb-2 text-gray-700">移動履歴:</p>
-              <div className="flex flex-wrap gap-1 leading-relaxed items-center">
-                {globalHistory.map((entry, i) => (
-                  <span key={i} className="flex items-center gap-1">
-                    <a 
-                      href={`https://ja.wikipedia.org/wiki/${encodeURIComponent(entry.title)}`} 
-                      target="_blank" 
-                      rel="noopener noreferrer" 
-                      className={`font-bold hover:underline ${entry.player === 1 ? 'text-red-500' : 'text-blue-500'}`}
-                    >
-                      {entry.title}
-                    </a>
-                    {i < globalHistory.length - 1 && <span className="text-gray-400 mx-1 flex-shrink-0">→</span>}
-                  </span>
-                ))}
-              </div>
-            </div>
-            
             {(() => {
               const goal = winner === 1 ? p1Target : p2Target;
               const moves = globalHistory.length - 1;
@@ -2132,6 +2107,17 @@ emitStateUpdate({
       )}
       <RulesModal open={showRules} onClose={() => setShowRules(false)} />
     </>
+  );
+}
+
+/** 履歴の1試合ぶん。開いたときだけ近さを調べる */
+function PastTrace({ record }: { record: PastGameRecord }) {
+  const [open, setOpen] = useState(false);
+  if (open) return <MatchTrace history={record.history} goals={[record.p1Target, record.p2Target]} winner={record.winner} />;
+  return (
+    <button onClick={() => setOpen(true)} className="w-full py-2.5 text-sm font-bold bg-gray-100 hover:bg-gray-200 text-gray-800 rounded-lg flex items-center justify-center gap-1.5">
+      <Play className="w-4 h-4" /> 試合の流れを見る（{record.history.length - 1}手）
+    </button>
   );
 }
 

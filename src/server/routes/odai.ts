@@ -5,12 +5,13 @@
  *   GET /api/hint?from=記事&goal=記事   次に踏むと近づくリンク
  *   GET /api/start?a=記事&b=記事        両者に公平なスタート記事（自由入力のゴール用）
  *   GET /api/route?from=記事&goal=記事  最短ルートの一例
+ *   POST /api/trace {pages, goals}     試合で通ったページごとの、両ゴールまでの手数
  *   GET /api/odai                      お題データの集計
  *   GET /api/odai/matches?difficulty=[&title=]
  */
 import { Router } from 'express';
 import type { Request } from 'express';
-import { drawMatch, getHint, getOverview, getRoute, LEVELS, listMatches, pickStart } from '../odai';
+import { drawMatch, getHint, getOverview, getRoute, LEVELS, listMatches, pickStart, traceMatch } from '../odai';
 import type { Level } from '../odai';
 import { fetchRandomArticle, getArticle } from '../wiki-api';
 
@@ -81,6 +82,22 @@ router.get('/start', async (req, res) => {
 
 router.get('/route', (req, res) => {
   res.json({ route: getRoute(str(req, 'from') ?? '', str(req, 'goal') ?? '') });
+});
+
+const MAX_TRACE = 300;
+router.post('/trace', async (req, res) => {
+  const { pages, goals } = (req.body ?? {}) as { pages?: unknown; goals?: unknown };
+  const ok = (v: unknown, max: number): v is string[] =>
+    Array.isArray(v) && v.length > 0 && v.length <= max && v.every((t) => typeof t === 'string' && !!t && t.length <= 256);
+  if (!ok(pages, MAX_TRACE) || !ok(goals, 2) || goals.length !== 2) {
+    return res.status(400).json({ error: 'pages and goals required' });
+  }
+  try {
+    res.json({ steps: await traceMatch(pages, [goals[0], goals[1]]) });
+  } catch (e) {
+    console.error('[trace]', e);
+    res.status(502).json({ error: '試合の流れを調べられませんでした' });
+  }
 });
 
 router.get('/odai', (_req, res) => res.json(getOverview()));

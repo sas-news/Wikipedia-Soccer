@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Trophy, Share2, Play, Home, ExternalLink } from 'lucide-react';
+import MatchTrace from './MatchTrace';
 import { encodeResult, shareCodeToUrl, type SharedResult } from '../shared/result';
 
 interface Props {
@@ -24,8 +25,12 @@ export default function SharedResult({ result, onPlaySame, onExit, onToast }: Pr
       .then(u => { if (alive && u) setShareUrl(u); });
     return () => { alive = false; };
   }, [result]);
+  // 長すぎる試合は、スタートと終盤だけを見せる
+  const trace = useMemo(
+    () => (result.h.length > 300 ? [result.h[0], ...result.h.slice(-299)] : result.h).map(([title, player]) => ({ title, player })),
+    [result]
+  );
   const winnerGoal = result.g[result.w - 1];
-  const loserGoal = result.g[result.w === 1 ? 1 : 0];
   const moves = result.m ?? result.h.length - 1;
   // h[0] はスタート地点（移動ではない）で player=1 として記録されるため -1。
   // 省略済み結果では result.c に実際の個人別手数が入る
@@ -62,32 +67,10 @@ export default function SharedResult({ result, onPlaySame, onExit, onToast }: Pr
           </div>
         </div>
 
-        <div className="text-left text-sm text-gray-500 bg-gray-50 p-4 rounded-lg max-h-56 overflow-y-auto">
-          <p className="font-bold mb-2 text-gray-700">移動履歴:</p>
-          <div className="flex flex-wrap gap-1 leading-relaxed items-center">
-            {result.h.map(([title, player], i) => (
-              <span key={i} className="flex items-center gap-1">
-                <a
-                  href={`https://ja.wikipedia.org/wiki/${encodeURIComponent(title)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={`font-bold hover:underline ${player === 1 ? 'text-red-500' : 'text-blue-500'}`}
-                >
-                  {title}
-                </a>
-                {i < result.h.length - 1 && <span className="text-gray-400 mx-1 flex-shrink-0">→</span>}
-              </span>
-            ))}
-          </div>
-          <p className="mt-2 text-xs text-gray-400">
-            もう一人のゴール: {loserGoal}
-          </p>
-          {result.t && (
-            <p className="mt-1 text-xs text-gray-400">
-              ※長い対戦のため途中の履歴は省略されています
-            </p>
-          )}
-        </div>
+        <MatchTrace history={trace} goals={result.g} winner={result.w} />
+        {(result.t || result.h.length > trace.length) && (
+          <p className="text-xs text-gray-500">※長い対戦のため途中の手は省略されています</p>
+        )}
 
         <div className="space-y-2">
           <button
