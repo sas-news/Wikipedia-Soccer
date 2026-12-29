@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
+import SoccerBall from './SoccerBall';
 
 type Player = 1 | 2;
 type Step = [number | null, number | null];
@@ -118,10 +119,10 @@ export default function MatchTrace({ history, goals, winner }: Props) {
             {steps && (
               <span
                 aria-hidden
-                className="absolute text-2xl leading-none bg-white rounded-full motion-safe:transition-all duration-300 ease-out"
+                className="absolute motion-safe:transition-all duration-300 ease-out"
                 style={{ left: x(at), top: y(at), transform: 'translate(-50%, -50%)' }}
               >
-                ⚽
+                <SoccerBall size={26} />
               </span>
             )}
           </div>

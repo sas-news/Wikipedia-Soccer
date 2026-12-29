@@ -139,7 +139,7 @@ async function startServer() {
     const merged = roomStates.get(roomId) ?? {};
     const phase = (state.phase as string | undefined) ?? (merged.phase as string | undefined);
     if (phase === 'won') return { ...state }; // 終局後は観戦者にも公開（結果画面用）
-    if (!role || role === 'spectator') {
+    if ((!role || role === 'spectator') && !(state.openGoals ?? merged.openGoals)) {
       const out = { ...state };
       for (const k of TARGET_KEYS) delete out[k];
       return out;
@@ -512,11 +512,7 @@ async function startServer() {
 
   app.use('/api', odaiRoutes);
 
-  // 結果共有: エンコード済み結果コードを外部テキストホストに預け、自ドメインの短いID
-  // (/r/<prov>.<id>) を発行する。自オリジン短縮を維持しつつURLを短くするための方式。
-  // (サーバー保存はRenderのephemeral diskで消えるため外部ホスト利用)
-  const shareLimiter = makeRateLimiter(30);
-  const shareCache = new Map<string, string>(); // code -> 'rs.xxx' 等の key
+  const shareLimiter = makeRateLimiter(60);
   // 外部ホストの応答は64KBまでに制限（巨大レスポンスでのメモリ圧迫を防ぐ）
   const readCappedText = async (r: Response, maxBytes = 64 * 1024): Promise<string | null> => {
     const len = Number(r.headers.get('content-length') ?? 0);
@@ -558,84 +554,40 @@ async function startServer() {
     if (!r.ok) return null;
     return readCappedText(r);
   };
-  const shareProviders: { key: string; upload: (code: string) => Promise<string | null>; read: (id: string) => Promise<string | null> }[] = [
-    {
-      key: 'rs',
-      upload: async (code) => {
-        const r = await fetch('https://paste.rs', { method: 'POST', body: code, signal: AbortSignal.timeout(8000) });
-        const u = (await r.text()).trim();
-        const m = u.match(/^https:\/\/paste\.rs\/([A-Za-z0-9_-]+)$/);
-        return m ? m[1] : null;
-      },
-      read: (id) => fetchText(`https://paste.rs/${id}`),
-    },
-    {
-      key: 'bb',
-      upload: async (code) => {
-        const r = await fetch('https://bytebin.lucko.me/post', { method: 'POST', body: code, signal: AbortSignal.timeout(8000) });
-        const data = await r.json().catch(() => null) as { key?: string } | null;
-        return data?.key && /^[A-Za-z0-9_-]+$/.test(data.key) ? data.key : null;
-      },
-      read: (id) => fetchText(`https://bytebin.lucko.me/${id}`),
-    },
-    {
-      key: 'cn',
-      upload: async (code) => {
-        const r = await fetch('https://paste.c-net.org', { method: 'POST', body: code, signal: AbortSignal.timeout(8000) });
-        const u = (await r.text()).trim();
-        const m = u.match(/^https:\/\/paste\.c-net\.org\/([A-Za-z0-9_-]+)$/);
-        return m ? m[1] : null;
-      },
-      read: (id) => fetchText(`https://paste.c-net.org/${id}`),
-    },
-  ];
-
-  // POST /api/share { code } -> { id: '<prov>.<id>' }
-  app.post('/api/share', async (req, res) => {
-    const code = typeof req.body?.code === 'string' ? req.body.code : '';
-    if (!code || code.length > 20000 || !decodeShareResultParam(code)) {
-      return res.status(400).json({ error: 'bad code' });
-    }
-    const cached = shareCache.get(code);
-    if (cached) return res.json({ id: cached });
-    if (!shareLimiter(req.ip || 'unknown')) {
-      return res.json({ id: null });
-    }
-    for (const p of shareProviders) {
+  // 以前の版が発行した /r/<prov>.<id> リンク（読み取りだけ残す）
+  const legacyHosts: Record<string, string> = {
+    rs: 'https://paste.rs/', bb: 'https://bytebin.lucko.me/', cn: 'https://paste.c-net.org/',
+  };
+  /** spoo.me の転送先から結果コードだけを取り出す。転送先へは飛ばさないので、
+   *  無関係な短縮IDを /r/ に付けられても外部サイトには誘導されない */
+  const readShortLink = async (id: string): Promise<string | null> => {
+    const r = await fetch(`https://spoo.me/${id}`, { redirect: 'manual', signal: AbortSignal.timeout(6000) });
+    const loc = r.headers.get('location');
+    return loc ? new URL(loc).searchParams.get('r') : null;
+  };
+  const resolved = new Map<string, SharedResult>();
+  const resolveShareKey = async (key: string, ip: string): Promise<SharedResult | null> => {
+    const hit = resolved.get(key);
+    if (hit) return hit;
+    const [, prov, id] = /^(?:([a-z]{2})\.)?([A-Za-z0-9_-]{1,64})$/.exec(key) ?? [];
+    if (!id || (prov && !legacyHosts[prov]) || !shareLimiter(ip)) return null;
+    for (let i = 0; i < 2; i++) {
       try {
-        const id = await p.upload(code);
-        if (!id) continue;
-        const key = `${p.key}.${id}`;
-        if (shareCache.size >= 500) {
-          const oldest = shareCache.keys().next().value;
-          if (oldest !== undefined) shareCache.delete(oldest);
+        const code = prov ? await fetchText(legacyHosts[prov] + id) : await readShortLink(id);
+        const result = code ? decodeShareResultParam(code) : null;
+        if (result) {
+          if (resolved.size >= 500) resolved.delete(resolved.keys().next().value!);
+          resolved.set(key, result);
         }
-        shareCache.set(code, key);
-        return res.json({ id: key });
-      } catch {
-        // 次のプロバイダへ
+        return result;
+      } catch (e) {
+        console.warn('[share] 読み込み失敗:', e instanceof Error ? e.message : e);
       }
     }
-    res.json({ id: null });
-  });
-
-  // GET /api/result/:key -> SharedResult JSON（/r/:key HTMLの裏側。開発時や直接API参照用）
-  const resolveShareKey = async (key: string): Promise<SharedResult | null> => {
-    const dot = key.indexOf('.');
-    if (dot < 0) return null;
-    const prov = shareProviders.find(p => p.key === key.slice(0, dot));
-    const id = key.slice(dot + 1);
-    if (!prov || !/^[A-Za-z0-9_-]+$/.test(id)) return null;
-    try {
-      const code = await prov.read(id);
-      if (!code) return null;
-      return decodeShareResultParam(code);
-    } catch {
-      return null;
-    }
+    return null;
   };
   app.get('/api/result/:key', async (req, res) => {
-    const result = await resolveShareKey(req.params.key);
+    const result = await resolveShareKey(req.params.key, req.ip || 'unknown');
     if (!result) return res.status(404).json({ error: 'not found' });
     res.json(result);
   });
@@ -678,7 +630,7 @@ async function startServer() {
     };
     // 短い結果リンク /r/<prov>.<id>
     app.get('/r/:key', async (req, res) => {
-      const result = await resolveShareKey(req.params.key).catch(() => null);
+      const result = await resolveShareKey(req.params.key, req.ip || 'unknown');
       if (!result) {
         res.sendFile(path.join(distPath, 'index.html'));
         return;

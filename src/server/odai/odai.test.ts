@@ -1,5 +1,7 @@
 /** npm test: 出題データが約束どおりか、ヒントが嘘をつかないかを確かめる（通信なし） */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { drawMatch, getOverview, getRoute, LEVELS, listMatches } from './index';
 import { isPlayableTitle, normalizeTitle } from '../../shared/title';
@@ -43,4 +45,13 @@ test('記事名の扱い', () => {
   assert.ok(isPlayableTitle('Re:ゼロから始める異世界生活'));
   assert.ok(!isPlayableTitle('Category:スポーツ'));
   assert.ok(!isPlayableTitle('ファイル:Example.jpg'));
+});
+
+test('画面に絵文字を使っていない（端末ごとに形が変わり、表示が崩れるため）', () => {
+  const files = fs.readdirSync('src', { recursive: true, encoding: 'utf8' }).map((f) => path.join('src', f))
+    .filter((f) => /\.(tsx?|js|css)$/.test(f)).concat('index.html', 'server.ts');
+  for (const f of files) {
+    const hit = fs.readFileSync(f, 'utf8').match(/\p{Emoji_Presentation}|\p{Extended_Pictographic}|\uFE0F|[\u{1D400}-\u{1D7FF}]/u);
+    assert.equal(hit, null, `${f} に ${hit?.[0]}`);
+  }
 });

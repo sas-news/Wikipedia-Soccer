@@ -81,8 +81,9 @@ async function pipeThrough(bytes: Uint8Array, stream: TransformStream<Uint8Array
   return new Uint8Array(await new Response(out).arrayBuffer());
 }
 
-// サーバー側の受理上限（/api/share のコード長・inflateRawSync の出力上限）と一致させる
-const MAX_CODE_LEN = 20000;
+// 展開後の上限はサーバーの inflateRawSync と一致させる
+// 短縮サービスとブラウザが確実に扱えるURL長に収める（超える試合は中盤を省略）
+const MAX_CODE_LEN = 6000;
 const MAX_JSON_BYTES = 512 * 1024;
 
 function countMovesPerPlayer(h: [string, 1 | 2][]): [number, number] {
@@ -126,26 +127,25 @@ export async function encodeResult(r: SharedResult): Promise<string | null> {
   return null;
 }
 
-/** 結果コードをサーバー経由で外部ホストに預け、自ドメインの短い /r/<id> URLを得る。
- *  失敗時はロング ?r= URLにフォールバック（機能は維持） */
+/** 結果コードを短い /r/<id> のURLにする。データは spoo.me の短縮リンクの中に預け、
+ *  表には自分のドメインだけを出す。永久保存ではない。
+ *  Renderのサーバーではなくブラウザから直接頼む。失敗時は長い ?r= URLで共有できる */
 export async function shareCodeToUrl(code: string): Promise<string> {
+  const longUrl = `${window.location.origin}/?r=${code}`;
   try {
-    const res = await fetch('/api/share', {
+    const res = await fetch('https://spoo.me/api/v1/shorten', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ long_url: longUrl }),
+      signal: AbortSignal.timeout(6000),
     });
-    if (res.ok) {
-      const data = await res.json() as { id?: string | null };
-      if (typeof data.id === 'string' && data.id) {
-        return `${window.location.origin}/r/${data.id}`;
-      }
-    }
+    const data = (await res.json()) as { short_url?: unknown };
+    const id = res.ok && typeof data.short_url === 'string' ? /spoo\.me\/([A-Za-z0-9_-]+)$/.exec(data.short_url)?.[1] : undefined;
+    if (id) return `${window.location.origin}/r/${id}`;
   } catch {
-    // fallthrough
+    // 短縮できないときは長いURLのまま渡す
   }
-  // フォールバックは /?r= に固定（/r/ 配下だと ?r= が読まれず結果が欠落する）
-  return `${window.location.origin}/?r=${code}`;
+  return longUrl;
 }
 
 /** URLパラメータ文字列 → SharedResult（解釈不能なら null） */

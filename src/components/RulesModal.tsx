@@ -9,7 +9,7 @@ const SectionTitle = ({ icon: Icon, children }: { icon: typeof Trophy; children:
 );
 
 const LINKS = [
-  { href: 'https://x.com/sas_shinbun', label: 'X: @sas_shinbun', glyph: '𝕏' },
+  { href: 'https://x.com/sas_shinbun', label: 'X: @sas_shinbun', glyph: 'x' },
   { href: 'https://sasnews.dev', label: 'HP: sasnews.dev', glyph: 'globe' },
   { href: 'https://github.com/sas-news/Wikipedia-Soccer', label: 'GitHub: sas-news/Wikipedia-Soccer', glyph: 'github' },
 ];
@@ -31,7 +31,7 @@ export const CreatorLinks = () => (
         ) : l.glyph === 'github' ? (
           <Github className="w-4 h-4" />
         ) : (
-          <span className="text-sm font-black">𝕏</span>
+          <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="currentColor" aria-hidden><path d="M18.9 2h3.4l-7.4 8.5L23.6 22h-6.8l-5.3-7-6.1 7H2l7.9-9.1L1.6 2h7l4.8 6.4L18.9 2zm-1.2 18h1.9L7.6 3.9h-2L17.7 20z" /></svg>
         )}
       </a>
     ))}
@@ -137,7 +137,7 @@ export default function RulesModal({ open, onClose }: { open: boolean; onClose: 
               <li><b>おまかせ</b>: 二人とも同じくらいの遠さになるお題を自動で選びます（おすすめ）</li>
               <li><b>自分たちで決める</b>: それぞれが好きな記事をゴールにできます（「くわしい設定」から）</li>
             </ul>
-            <p className="text-xs text-gray-500">相手のゴールは秘密 — 自分のゴールだけが分かる。</p>
+            <p className="text-xs text-gray-500">相手のゴールは秘密です。「くわしい設定」で、お互いに見えるモードにもできます。</p>
           </section>
 
           <section className="space-y-2">
