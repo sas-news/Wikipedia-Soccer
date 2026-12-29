@@ -7,4 +7,4 @@ coverage/
 .env*
 !.env.example
 # お題収集の途中ファイル（npm run odai:collect）
-data/
+/data/
