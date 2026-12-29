@@ -48,6 +48,7 @@ npm run odai:update   # 収集(10分前後) → 選別(数分)
 | `GET /api/start?a=&b=` | 二人から同じくらい遠いスタート記事 |
 | `GET /api/hint?from=&goal=` | 次に踏むとゴールへ近づくリンク |
 | `GET /api/route?from=&goal=` | 最短ルートの一例 |
+| `POST /api/trace` | 通ったページごとの、両ゴールまでの手数 |
 | `GET /api/odai`, `/api/odai/matches` | お題データの一覧 |
 
 ## 構成
