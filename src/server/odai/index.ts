@@ -120,14 +120,15 @@ async function reachOf(goalRaw: string): Promise<Reach> {
 
 export async function getHint(fromRaw: string, goalRaw: string): Promise<Hint> {
   const [from, goal, reach] = await Promise.all([getArticle(fromRaw), getArticle(goalRaw), reachOf(goalRaw)]);
-  // Wikipedia に問い合わせできないときは、手元のリンク網だけで答える
-  const live = await getLinks(from.title).catch(() => null);
-  const fromId = idOf.get(from.title);
-  const links = live ?? (fromId === undefined ? [] : graph.out[fromId].map((i) => graph.titles[i]));
   const { seeds, left } = reach;
+  // 長い記事のリンクは途中で打ち切られ、問い合わせ自体が失敗することもあるので、手元のリンク網でも補う
+  const fromId = idOf.get(from.title);
+  const links = new Set(await getLinks(from.title).catch(() => [] as string[]));
+  if (fromId !== undefined) for (const i of graph.out[fromId]) links.add(graph.titles[i]);
+  if (left(from.title) === 1) links.add(goal.title);
   const fame = (t: string) => { const i = idOf.get(t); return i === undefined ? 0 : inn[i].length; };
 
-  const best = links.filter((t) => t !== from.title)
+  const best = [...links].filter((t) => t !== from.title)
     .map((title) => ({ title, left: left(title) }))
     .filter((l) => l.left < 255)
     .sort((x, y) => x.left - y.left || fame(y.title) - fame(x.title));
