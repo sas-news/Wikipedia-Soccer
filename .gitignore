@@ -6,7 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
-# DBはリポジトリに持たず GitHub Release "data-latest" からDLする。
-# 例外はデータ更新をRenderに通知するVERSIONマーカーのみ
-data/*
-!data/VERSION
+# お題収集の途中ファイル（npm run odai:collect）
+data/
