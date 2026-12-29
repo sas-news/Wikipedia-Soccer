@@ -1,97 +1,68 @@
-# Wikipedia Soccer - 連想ペア出題
+# Wikipedia Soccer
 
-2人対戦型Wikipediaレースゲーム。2人のゴール記事を「連想距離がちょうど良いペア」としてセットで抽選します。
+Wikipediaの記事のリンクをたどって、先に自分のゴール記事へ着いた人が勝ちの2人対戦ゲームです。
+今いるページは二人で共有します。ボールを引っぱり合うように、交互にリンクを押して進みます。
 
-## 機能
+- **この端末で2人**: 自動で決まったゴールを、画面を渡し合って確認したらキックオフ
+- **離れた友だちと**: 部屋を作って招待リンクを送るだけ。回線が切れても同じリンクで復帰できます
+- **ヒント**: ゴールまであと何手かが分かり、近づくリンクを光らせられます
 
-- **ペア出題**: P1・P2のゴールを連想ペアとしてまとめて抽選（やさしい/ちょうど良い/難しい）
-- **対称スタート**: 両ゴールからの距離が均衡なスタートページ候補を提示
-- **オンライン対戦**: Socket.ioによるリアルタイム対戦。座席制ルーム管理で、回線が切れても同じ Room ID で復帰・再開できます（観戦者の出入りは対戦に影響しません）
-- **ゴールプール内訳**: 収録記事・帯別ペア分布・記事ごとのペア詳細を閲覧
-
-## インストール
+## 開発
 
 ```bash
 npm install
-npm run db:fetch  # プールDBをGitHub Release "data-latest" から取得して展開
+npm run dev     # http://localhost:3011
+npm test        # お題とルールの確認
+npm run lint    # 型チェック
 ```
 
-DBはリポジトリに同梱していません（容量対策）。`data-latest` リリースには常に最新の `difficulty.db.gz` があります。
+お題データはリポジトリに入っているので、追加の準備は不要です。
 
-## 開発サーバーの起動
+## お題の決め方
+
+「スタートから二人のゴールまでが同じくらい遠い」ことを、実際のリンク網で確かめて選んでいます。
+
+1. `src/server/odai/goals.ts` — 誰でも知っている言葉だけを人の手で選んだゴール候補
+2. `collect.ts` — 候補と、そこから多くリンクされる中継記事のリンクを収集（リダイレクトは正式名に解決）
+3. `build.ts` — 組み合わせを大量に作り、次を満たすものだけを採用
+   - スタートから両ゴールまでの最短手数が同じ
+   - ゴールへの入口（リンク元の記事数）の差が1.4倍以内
+   - 実際のルールで1000回模擬対戦させて、先手の勝率が45〜55%
+   - 決着までの手数が、その難易度の範囲に収まる
+
+結果は `src/server/odai/data/` の2ファイルです。ゴールの言葉を足したいときは `goals.ts` に書き足して、
 
 ```bash
-npm run dev
+npm run odai:update   # 収集(10分前後) → 選別(数分)
 ```
 
-サーバーが `http://localhost:3011` で起動します。
+毎月1日に GitHub Actions（Odai refresh）が同じ処理を行い、main に反映します。
+模擬対戦のボットは人間を大まかにまねたものなので、手数や勝率は目安です。
 
-## 出題システム
+## API
 
-ゴール記事は **記事プール**（カテゴリ層別サンプリングで収集した約3,000記事）から選ばれ、
-全ペアの連結構造を前計算した `assoc_pairs` テーブルから抽選します。ゲーム中のWikipedia API呼び出しはありません。
+| エンドポイント | 説明 |
+|---|---|
+| `GET /api/match?difficulty=near\|easy\|medium\|hard` | お題を1つ引く（`a=` でP1のゴールを固定、`avoid=` で最近の記事を除外） |
+| `GET /api/article?title=` | 記事の正式名・別名・説明 |
+| `GET /api/start?a=&b=` | 二人から同じくらい遠いスタート記事 |
+| `GET /api/hint?from=&goal=` | 次に踏むとゴールへ近づくリンク |
+| `GET /api/route?from=&goal=` | 最短ルートの一例 |
+| `GET /api/odai`, `/api/odai/matches` | お題データの一覧 |
 
-### 難易度 = 関係の遠近 × 語の易しさ
+## 構成
 
-| プリセット | 帯 | 語のゲート |
-|---|---|---|
-| やさしい | ideal（曲がり道が両方向あり、決闘点が少ない） | 有名語のみ（pv/被リンク上位＋難語系統除外＋短いタイトル） |
-| ちょうど良い | ideal | 中堅語まで |
-| 難しい | hard（近接だが曲がり道が少ない、3手経路はある） | なし |
-
-### 帯の定義
-
-- **near**: direct link または duel≥4 → 近すぎ（先番勝ち）。出題しないが統計用に保存はする
-- **ideal**: duel≤3 かつ同/隣接ドメイン かつ bendが両方向≥1または合計≥3
-- **hard**: duel≤1, bend≤1, paths3≥10, 同/隣接ドメイン → 遠いが届く
-- **weak/far**: 出題しない。weakはDB容量を圧迫するため収集時に保存しない
-
-## API エンドポイント
-
-| メソッド | エンドポイント | 説明 |
-|---------|--------------|------|
-| GET | `/api/match?difficulty=easy\|medium\|hard` | ペア抽選（`&a=タイトル` でA固定のB探し） |
-| GET | `/api/random` | 完全ランダム記事（スタートページ用） |
-| GET | `/api/pool/stats` | プール統計 |
-| GET | `/api/pool/articles?band=&q=` | プール記事一覧 |
-| GET | `/api/pool/pairs?a=` | 記事のペア詳細 |
-
-## プールDBの再生成
-
-```bash
-npx tsx src/server/pool-collect.ts --fresh   # プール収集（~10分、POOL_LIMITで規模変更可）
-npx tsx src/server/assoc.ts                   # ペア前計算（weak帯は保存しない）
-gzip -kf data/difficulty.db                   # リリースアセット用アーカイブ
+```
+server.ts                    # Express + Socket.io（部屋の管理、記事ページのプロキシ）
+src/App.tsx                  # 画面とゲーム進行
+src/components/              # トップ、ゴール確認、ヒント、ルールなど
+src/server/odai/             # お題の収集・選別・出題・ヒント
+src/server/game-frame.*      # 記事ページに埋め込むスクリプトとスタイル
+src/shared/                  # サーバーと画面で共通の処理
 ```
 
-GitHub Actions の `pool-refresh` ワークフローが月次で自動実行し、成果物を GitHub Release `data-latest` のアセットとして公開します（最後に `data/VERSION` をバンプpushして Render 自動デプロイを起動）。
-
-## 技術スタック
-
-- **Frontend**: React 19 + TypeScript + TailwindCSS + Vite
-- **Backend**: Express + Socket.io + better-sqlite3
-- **API**: MediaWiki API + Wikimedia REST API（オフライン収集時のみ）
+React 19 / TypeScript / Tailwind CSS / Vite / Express / Socket.io
 
 ## デプロイ
 
 `DEPLOY.md` 参照。Render無料枠 + `render.yaml` Blueprint。
-
-## プロジェクト構成
-
-```
-src/
-  server/
-    db.ts                  # SQLite接続
-    pool.ts                # プール/ペアのスキーマ＋クエリ
-    pool-collect.ts        # プール収集スクリプト
-    assoc.ts               # 連想ペア前計算
-    domains.ts             # ドメイン分類
-    wiki-api.ts            # Wikipedia APIラッパー（ランダム記事のみ）
-    routes/
-      match.ts             # ペア抽選API
-      pool.ts              # プ���ル内訳API
-  components/
-    ArticleInspector.tsx   # ゴールプール内訳ページ
-  App.tsx                  # メインアプリ
-server.ts                  # サーバー起動
-```

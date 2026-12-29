@@ -52,12 +52,12 @@ export default function SharedResult({ result, onPlaySame, onExit, onToast }: Pr
         <div className="grid grid-cols-2 gap-2 text-sm">
           <div className="p-3 bg-red-50 border border-red-200 rounded-lg">
             <p className="font-bold text-red-600">Player 1</p>
-            <p className="text-gray-700 break-all">目標: {result.g[0]}</p>
+            <p className="text-gray-700 break-all">ゴール: {result.g[0]}</p>
             <p className="text-gray-500 text-xs mt-1">{p1Moves}手</p>
           </div>
           <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg">
             <p className="font-bold text-blue-600">Player 2</p>
-            <p className="text-gray-700 break-all">目標: {result.g[1]}</p>
+            <p className="text-gray-700 break-all">ゴール: {result.g[1]}</p>
             <p className="text-gray-500 text-xs mt-1">{p2Moves}手</p>
           </div>
         </div>
@@ -80,7 +80,7 @@ export default function SharedResult({ result, onPlaySame, onExit, onToast }: Pr
             ))}
           </div>
           <p className="mt-2 text-xs text-gray-400">
-            惜敗側の目標: {loserGoal}
+            もう一人のゴール: {loserGoal}
           </p>
           {result.t && (
             <p className="mt-1 text-xs text-gray-400">

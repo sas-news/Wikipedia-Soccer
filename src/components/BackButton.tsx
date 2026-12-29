@@ -2,7 +2,7 @@ import { ArrowLeft } from 'lucide-react';
 
 export default function BackButton({
   onClick,
-  label = '設定画面に戻る',
+  label = 'トップへ戻る',
 }: {
   onClick: () => void;
   label?: string;

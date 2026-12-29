@@ -2,15 +2,12 @@ import express from 'express';
 import compression from 'compression';
 import path from 'path';
 import fs from 'fs';
-import { gunzipSync, inflateRawSync } from 'zlib';
-import Database from 'better-sqlite3';
+import { inflateRawSync } from 'zlib';
 import { createServer } from 'http';
 import { Server, Socket } from 'socket.io';
-import { initDatabase, closeDatabase } from './src/server/db';
-import { initPoolSchema } from './src/server/pool';
-import { fetchRandomArticles } from './src/server/wiki-api';
-import matchRoutes from './src/server/routes/match';
-import poolRoutes from './src/server/routes/pool';
+import { WIKI_UA } from './src/server/wiki-api';
+import odaiRoutes from './src/server/routes/odai';
+import { gameFrame, errorPage } from './src/server/game-frame';
 import { base64UrlDecode, parseSharedResult, type SharedResult } from './src/shared/result';
 
 /** プロキシのページキャッシュ（記事は頻繁に書き換わらない前提の短命キャッシュ） */
@@ -40,6 +37,11 @@ function wikiCacheSet(key: string, body: Buffer | string, contentType: string) {
 /** 単純なIPレート制限（Render等のリバプロ配下で trust proxy=1 前提） */
 function makeRateLimiter(maxPerMin: number) {
   const hits = new Map<string, { count: number; resetAt: number }>();
+  // 期限切れの記録を捨てる（長時間稼働でたまり続けるのを防ぐ）
+  setInterval(() => {
+    const now = Date.now();
+    for (const [ip, e] of hits) if (now > e.resetAt) hits.delete(ip);
+  }, 5 * 60_000).unref();
   return (ip: string): boolean => {
     const now = Date.now();
     const e = hits.get(ip);
@@ -56,7 +58,7 @@ const proxyLimiter = makeRateLimiter(180);
 /** ソケットイベントの簡易スロットル: 1秒あたりの発火上限 */
 function makeSocketThrottle(perSec: number) {
   const buckets = new Map<string, { count: number; resetAt: number }>();
-  return (socketId: string): boolean => {
+  const allow = (socketId: string): boolean => {
     const now = Date.now();
     const b = buckets.get(socketId);
     if (!b || now > b.resetAt) {
@@ -66,63 +68,10 @@ function makeSocketThrottle(perSec: number) {
     b.count += 1;
     return b.count <= perSec;
   };
-}
-
-const WIKI_PAGE_UA =
-  'WikipediaSoccerGame/1.0 (https://github.com/sas-news/Wikipedia-Soccer; in-game proxy)';
-
-/** プールDBの配置先と取得元（render.yaml のビルド時DLと同じアセット） */
-const POOL_DB_URL =
-  process.env.POOL_DB_URL ??
-  'https://github.com/sas-news/Wikipedia-Soccer/releases/download/data-latest/difficulty.db.gz';
-const POOL_DB_PATH = path.join(process.cwd(), 'data', 'difficulty.db');
-const POOL_DB_MIN_BYTES = 1024 * 1024;
-const POOL_DB_FETCH_TIMEOUT_MS = 60_000;
-
-/** サイズだけでなく中身も確認: 不完全なDBが残っていても再取得する */
-function poolDbUsable(p: string): boolean {
-  try {
-    if (!fs.existsSync(p) || fs.statSync(p).size < POOL_DB_MIN_BYTES) return false;
-    const d = new Database(p, { readonly: true, fileMustExist: true });
-    try {
-      const pairs = (d.prepare('SELECT COUNT(*) c FROM assoc_pairs').get() as { c: number }).c;
-      const elig = (d.prepare('SELECT COUNT(*) c FROM pool_articles WHERE eligible=1').get() as { c: number }).c;
-      return pairs > 0 && elig > 0;
-    } finally {
-      d.close();
-    }
-  } catch {
-    return false;
-  }
-}
-
-/** DB未配置でも起動時に自力取得してフォールバック出題を防ぐ（ビルド時DL失敗・ローカル未fetchを自癒） */
-async function ensurePoolDb(): Promise<void> {
-  const tmpPath = `${POOL_DB_PATH}.dl-${process.pid}`;
-  try {
-    if (poolDbUsable(POOL_DB_PATH)) return;
-    console.log('[pool] DB未配置/不完全 — リリースアセットから取得します...');
-    const res = await fetch(POOL_DB_URL, { signal: AbortSignal.timeout(POOL_DB_FETCH_TIMEOUT_MS) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const raw = gunzipSync(Buffer.from(await res.arrayBuffer()));
-    fs.mkdirSync(path.dirname(POOL_DB_PATH), { recursive: true });
-    // 一時ファイルに書いて検証後に原子置換（中断で本体を壊さない）
-    fs.writeFileSync(tmpPath, raw);
-    if (!poolDbUsable(tmpPath)) throw new Error('取得したDBが不完全です');
-    fs.renameSync(tmpPath, POOL_DB_PATH);
-    console.log(`[pool] DB配置完了 (${raw.length} bytes)`);
-  } catch (e) {
-    console.warn('[pool] DB取得失敗 — フォールバック出題で起動します:', e);
-  } finally {
-    fs.rmSync(tmpPath, { force: true });
-  }
+  return Object.assign(allow, { forget: (socketId: string) => buckets.delete(socketId) });
 }
 
 async function startServer() {
-  await ensurePoolDb();
-  initDatabase();
-  initPoolSchema();
-
   const app = express();
   app.set('trust proxy', 1);
   app.use(compression());
@@ -148,13 +97,30 @@ async function startServer() {
   const roomSuspended = new Set<string>();
   const socketRoles = new Map<string, { roomId: string; role: 1 | 2 | 'spectator' }>();
   const explicitQuit = new Set<string>();
-  // プレイヤー席が回線断で空いている部屋（フェーズに関係なく復帰を検知するため）
-  const roomPeerGone = new Set<string>();
+  // 回線断で空いているプレイヤー席（`${roomId}:p1` 形式。フェーズに関係なく復帰を検知するため）
+  const goneSeats = new Set<string>();
   // 席の請求: 切断しても token を一定時間保持し、復帰を優先する。
   // キーは `${roomId}:${seat}` で席ごと独立（両者同時断で上書きされないよう）
   const SEAT_CLAIM_MS = 10 * 60 * 1000;
   const seatClaims = new Map<string, { token: string; until: number }>();
   const claimKey = (roomId: string, seat: 'p1' | 'p2') => `${roomId}:${seat}`;
+  // 全員の回線が切れても、同じ Room ID で復帰できるよう少しの間は部屋を残す
+  const emptyRoomTimers = new Map<string, NodeJS.Timeout>();
+  const keepRoom = (roomId: string) => {
+    clearTimeout(emptyRoomTimers.get(roomId));
+    emptyRoomTimers.delete(roomId);
+  };
+  const destroyRoom = (roomId: string) => {
+    keepRoom(roomId);
+    roomSeats.delete(roomId);
+    roomStates.delete(roomId);
+    roomRecords.delete(roomId);
+    roomSuspended.delete(roomId);
+    for (const seat of ['p1', 'p2'] as const) {
+      goneSeats.delete(claimKey(roomId, seat));
+      seatClaims.delete(claimKey(roomId, seat));
+    }
+  };
   const newRoomSeats = (): RoomSeats => ({
     p1: { sid: null, token: null },
     p2: { sid: null, token: null },
@@ -207,8 +173,6 @@ async function startServer() {
   const throttleLow = makeSocketThrottle(5); // undo/suspend 等
 
   io.on('connection', (socket: Socket) => {
-    console.log('A user connected:', socket.id);
-
     const inRoom = (roomId: unknown): roomId is string =>
       typeof roomId === 'string' && socket.rooms.has(roomId);
     // 状態を変更するイベントはプレイヤー席のみ許可（観戦者は操作不可）
@@ -228,6 +192,7 @@ async function startServer() {
       const roomId = raw.trim().toLowerCase().slice(0, 64);
       if (!roomId) return;
 
+      keepRoom(roomId);
       let seats = roomSeats.get(roomId);
       if (!seats) {
         seats = newRoomSeats();
@@ -286,9 +251,11 @@ async function startServer() {
         io.to(roomId).emit('game_ready');
       }
       // 回線断で空いたプレイヤー席が同 token で復帰した → フェーズ問わず相手に復帰を通知
-      if (playerNum !== 'spectator' && roomPeerGone.has(roomId)) {
-        roomPeerGone.delete(roomId);
-        socket.to(roomId).emit('peer_rejoined');
+      if (playerNum !== 'spectator') {
+        const [mine, other] = playerNum === 1 ? (['p1', 'p2'] as const) : (['p2', 'p1'] as const);
+        if (goneSeats.delete(claimKey(roomId, mine))) socket.to(roomId).emit('peer_rejoined');
+        // 二人とも切れていた場合、先に戻った側へ「相手はまだ不在」と伝える
+        if (inPlay && goneSeats.has(claimKey(roomId, other))) socket.emit('peer_left');
       }
       if (state) socket.emit('sync_state', filterStateForRole(roomId, state, playerNum));
       const records = roomRecords.get(roomId);
@@ -408,25 +375,31 @@ async function startServer() {
       }
       // プレイヤーの切断は「復帰待ち」を通知（観戦者の出入りは何も送らない）
       if (role !== 'spectator' && !explicitQuit.has(socket.id)) {
-        roomPeerGone.add(roomId);
+        if (seatKey) goneSeats.add(claimKey(roomId, seatKey));
         socket.to(roomId).emit('peer_left');
       }
-      explicitQuit.delete(socket.id);
+      const quit = explicitQuit.delete(socket.id);
+      // 自分から退出したらこの部屋の対戦は終わり。席と途中経過を空けて、次の人が座れるようにする
+      if (quit && seats && seatKey) {
+        seatClaims.delete(claimKey(roomId, seatKey));
+        seats[seatKey].token = null;
+        roomStates.delete(roomId);
+        roomSuspended.delete(roomId);
+      }
 
       const room = io.sockets.adapter.rooms.get(roomId);
       if (!room || room.size <= 1) {
-        roomSeats.delete(roomId);
-        roomStates.delete(roomId);
-        roomRecords.delete(roomId);
-        roomSuspended.delete(roomId);
-        roomPeerGone.delete(roomId);
-        seatClaims.delete(claimKey(roomId, 'p1'));
-        seatClaims.delete(claimKey(roomId, 'p2'));
+        if (quit || role === 'spectator' && !seatClaims.has(claimKey(roomId, 'p1')) && !seatClaims.has(claimKey(roomId, 'p2'))) {
+          destroyRoom(roomId);
+        } else {
+          keepRoom(roomId);
+          emptyRoomTimers.set(roomId, setTimeout(() => destroyRoom(roomId), SEAT_CLAIM_MS).unref());
+        }
       }
     });
 
     socket.on('disconnect', () => {
-      console.log('User disconnected:', socket.id);
+      for (const t of [throttleHigh, throttleMid, throttleLow]) t.forget(socket.id);
     });
   });
 
@@ -455,7 +428,7 @@ async function startServer() {
     try {
       const ip = req.ip || 'unknown';
       if (!proxyLimiter(ip)) {
-        return res.status(429).send('Too many requests');
+        return res.status(429).type('html').send(errorPage('busy'));
       }
       const wikiPath = (req.params as Record<number, string>)[0] ?? '';
       const cacheKey = wikiPath;
@@ -483,7 +456,7 @@ async function startServer() {
         const response = await fetch(url, {
           signal: AbortSignal.timeout(15000),
           headers: {
-            'User-Agent': WIKI_PAGE_UA,
+            'User-Agent': WIKI_UA,
           },
           redirect: 'manual',
         });
@@ -501,24 +474,10 @@ async function startServer() {
           return res.status(502).send('Unexpected redirect from Wikipedia');
         }
 
+        // 開けなかったときに無関係な記事を出すと、画面とゲームの現在地がずれて詰む。正直に知らせる
         if (!response.ok) {
-          try {
-            const randomRes = await fetch(
-              `https://ja.wikipedia.org/w/api.php?action=query&list=random&rnnamespace=0&rnlimit=1&format=json&_cb=${Date.now()}`,
-              {
-                signal: AbortSignal.timeout(15000),
-                headers: { 'User-Agent': WIKI_PAGE_UA },
-              }
-            );
-            const randomData = (await randomRes.json()) as { query?: { random?: Array<{ title: string }> } };
-            const fallbackTitle = randomData.query?.random?.[0]?.title;
-            if (!fallbackTitle) throw new Error('no random title');
-            return res.redirect(`/proxy/wiki/${encodeURIComponent(fallbackTitle)}`);
-          } catch (e) {
-            return res
-              .status(response.status)
-              .send(`Failed to fetch from Wikipedia: ${response.statusText}`);
-          }
+          const missing = response.status === 404;
+          return res.status(missing ? 404 : 502).type('html').send(errorPage(missing ? 'missing' : 'busy'));
         }
 
         const contentType = response.headers.get('content-type');
@@ -531,238 +490,7 @@ async function startServer() {
           return res.send(body);
         }
 
-        let html = await response.text();
-
-        // Inject base tag so assets resolve correctly against wikipedia domain
-        html = html.replace('<head>', '<head><base href="https://ja.wikipedia.org/" target="_self">');
-
-        // Inject scripts and styles to adapt Wikipedia for our iframe game
-        const script = `
-        <style>
-          /* Hide standard Wikipedia navigation and tools */
-          #mw-head, #mw-panel, #p-personal, #footer, .mw-editsection, .vector-header-container, #vector-main-menu-dropdown { display: none !important; }
-          /* Hide search and forms to prevent cheating */
-          form, input, #p-search, .cdx-search-input, .vector-search-box { display: none !important; }
-          #content { margin-left: 0 !important; margin-top: 0 !important; padding-top: 1rem !important; }
-          /* Vector/Wikipedia 標準の目次UIはゲーム用ドロワーに置き換える（ページ上部に固まって出るのを防ぐ） */
-          .vector-toc-pinned-container, .vector-toc-unpinned-container, #vector-toc-unpinned-container, #vector-toc, .vector-toc-landmark, .mw-table-of-contents, .vector-page-titlebar-toc, .vector-sticky-header-toc, #vector-page-titlebar-toc { display: none !important; }
-          body { background-color: #ffffff; padding-top: 40px !important; }
-          html { scroll-padding-top: 44px; }
-          /* 常駐タイトルバー: どの位置にいても現在ページ名を表示 */
-          #ws-bar { position: fixed; top: 0; left: 0; right: 0; height: 40px; z-index: 2147483000; background: rgba(255,255,255,.97); border-bottom: 1px solid #d8d8d8; display: flex; align-items: center; gap: 8px; padding: 0 10px; font-family: -apple-system, 'Hiragino Kaku Gothic ProN', sans-serif; }
-          #ws-bar .ws-ttl { flex: 1; min-width: 0; font-size: 14px; font-weight: bold; color: #202122; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-          #ws-toc-btn { flex: none; font-size: 13px; font-weight: bold; color: #202122; background: #f8f9fa; border: 1px solid #a2a9b1; border-radius: 6px; padding: 6px 10px; }
-          /* 目次ドロワー: ページのどの位置からでも開ける */
-          #ws-toc { position: fixed; top: 40px; bottom: 0; left: 0; width: 280px; max-width: 85vw; z-index: 2147483001; background: #fff; border-right: 1px solid #d8d8d8; box-shadow: 2px 0 12px rgba(0,0,0,.2); overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 6px 0 24px; font-family: sans-serif; }
-          #ws-toc[hidden] { display: none; }
-          #ws-toc a { display: block; padding: 9px 16px; color: #3366cc; font-size: 14px; line-height: 1.4; text-decoration: none; }
-          #ws-toc a:active { background: #eaecf0; }
-          #ws-toc a.lv3 { padding-left: 32px; font-size: 13px; color: #54595d; }
-          #ws-toc .ws-toc-empty { padding: 12px 16px; color: #72777d; font-size: 13px; }
-        </style>
-        <script>
-          // Report the canonical title so the parent can score redirect hits
-          try {
-            var canon = (window.mw && mw.config && mw.config.get('wgTitle')) || '';
-            if (!canon) {
-              canon = (document.title || '').replace(/ - Wikipedia.*$/, '');
-            }
-            window.parent.postMessage({ type: 'WIKI_PAGE_INFO', title: canon }, '*');
-          } catch (e) {}
-
-          // Listen for scroll syncing from parent
-          let isSyncingScroll = false;
-          let syncScrollTimeout;
-          window.addEventListener('message', function(e) {
-            if (e.data.type === 'SYNC_SCROLL') {
-              isSyncingScroll = true;
-              window.scrollTo({ top: e.data.scrollY, behavior: 'smooth' });
-              clearTimeout(syncScrollTimeout);
-              syncScrollTimeout = setTimeout(() => {
-                isSyncingScroll = false;
-              }, 250);
-            }
-          });
-
-          // Report scrolling to parent
-          let ticking = false;
-          window.addEventListener('scroll', function() {
-            if (isSyncingScroll) return;
-            if (!ticking) {
-              window.requestAnimationFrame(function() {
-                window.parent.postMessage({ type: 'WIKI_SCROLL', scrollY: window.scrollY }, '*');
-                ticking = false;
-              });
-              ticking = true;
-            }
-          });
-
-          function handleLinkActivation(e) {
-            const a = e.target.closest('a');
-            if (!a) return;
-            const hrefAtt = a.getAttribute('href');
-            if (!hrefAtt) { e.preventDefault(); return; }
-
-            // Allow anchor links (toc, notes) to work normally within the frame
-            if (hrefAtt.startsWith('#')) {
-              e.preventDefault();
-              try {
-                const targetId = decodeURIComponent(hrefAtt.substring(1));
-                const targetEl = document.getElementById(targetId) || document.getElementById(hrefAtt.substring(1));
-                if (targetEl) targetEl.scrollIntoView();
-              } catch (err) {
-                console.error('Anchor navigation error:', err);
-              }
-              return;
-            }
-
-            e.preventDefault(); // Stop normal navigation (including middle-click)
-
-            try {
-              const url = new URL(a.href);
-              if (url.pathname.startsWith('/wiki/')) {
-                const title = url.pathname.replace('/wiki/', '');
-                if (title.includes(':')) {
-                  console.log('Blocked namespace:', title);
-                  return;
-                }
-                window.parent.postMessage({ type: 'WIKI_LINK_CLICK', title: title }, '*');
-              }
-            } catch(err) {
-              console.error(err);
-            }
-          }
-
-          document.addEventListener('click', handleLinkActivation);
-          // ホイールクリック/修飾キークリックでの新タブ迂回を塞ぐ
-          document.addEventListener('auxclick', function(e) {
-            if (e.button === 1) handleLinkActivation(e);
-          });
-          // リンク上のコンテキストメニュー経由の外部遷移も塞ぐ
-          document.addEventListener('contextmenu', function(e) {
-            if (e.target.closest('a')) e.preventDefault();
-          });
-
-          // Report cursor position
-          let cursorTicking = false;
-          function sendCursor(x, y) {
-            if (!cursorTicking) {
-              window.requestAnimationFrame(function() {
-                window.parent.postMessage({
-                  type: 'WIKI_CURSOR',
-                  x: x / window.innerWidth,
-                  y: y / window.innerHeight
-                }, '*');
-                cursorTicking = false;
-              });
-              cursorTicking = true;
-            }
-          }
-          window.addEventListener('mousemove', function(e) {
-            sendCursor(e.clientX, e.clientY);
-          });
-          window.addEventListener('touchmove', function(e) {
-            if (e.touches.length > 0) {
-              sendCursor(e.touches[0].clientX, e.touches[0].clientY);
-            }
-          });
-
-          window.addEventListener('message', function(e) {
-            if (e.data.type === 'GET_RANDOM_LINK') {
-              var currentTitle = e.data.currentTitle || '';
-              try { currentTitle = decodeURIComponent(currentTitle).replace(/_/g, ' '); } catch(err) {}
-              var currentPathTitle = window.location.pathname.replace('/wiki/', '');
-              try { currentPathTitle = decodeURIComponent(currentPathTitle).replace(/_/g, ' '); } catch(err) {}
-              var mainPageTitles = ['メインページ', 'Main Page'];
-              var pageTitle = document.title || '';
-              var bodyText = document.body ? document.body.innerText : '';
-              var isErrorPage = /エラー|Error|404|Not Found|項目はありません|does not exist/i.test(pageTitle) || /項目はありません|does not exist|このページは存在しません/i.test(bodyText);
-              if (isErrorPage) {
-                window.parent.postMessage({ type: 'RANDOM_LINK_RESULT', title: null }, '*');
-                return;
-              }
-              var allLinks = Array.from(document.links);
-              var validLinks = allLinks.filter(function(a) {
-                try {
-                  var url = new URL(a.href);
-                  if (!url.pathname.startsWith('/wiki/')) return false;
-                  var linkTitle = decodeURIComponent(url.pathname.replace('/wiki/', '')).replace(/_/g, ' ');
-                  if (!linkTitle) return false;
-                  if (linkTitle.includes(':')) return false;
-                  if (linkTitle === currentTitle) return false;
-                  if (linkTitle === currentPathTitle) return false;
-                  for (var i = 0; i < mainPageTitles.length; i++) {
-                    if (linkTitle === mainPageTitles[i]) return false;
-                  }
-                  return true;
-                } catch(err) {
-                  return false;
-                }
-              });
-              if (validLinks.length > 0) {
-                var randomLink = validLinks[Math.floor(Math.random() * validLinks.length)];
-                var title = decodeURIComponent(new URL(randomLink.href).pathname.replace('/wiki/', '')).replace(/_/g, ' ');
-                window.parent.postMessage({ type: 'RANDOM_LINK_RESULT', title: title }, '*');
-              } else {
-                window.parent.postMessage({ type: 'RANDOM_LINK_RESULT', title: null }, '*');
-              }
-            }
-          });
-
-          // ゲーム用タイトルバー＋目次ドロワー（サイト標準の目次UIはCSSで非表示にしている）
-          try {
-            var wsBar = document.createElement('div');
-            wsBar.id = 'ws-bar';
-            var wsTocBtn = document.createElement('button');
-            wsTocBtn.id = 'ws-toc-btn';
-            wsTocBtn.type = 'button';
-            wsTocBtn.textContent = '目次';
-            var wsTtl = document.createElement('span');
-            wsTtl.className = 'ws-ttl';
-            wsTtl.textContent = canon || (document.title || '').replace(/ - Wikipedia.*$/, '');
-            wsBar.appendChild(wsTocBtn);
-            wsBar.appendChild(wsTtl);
-
-            var wsToc = document.createElement('nav');
-            wsToc.id = 'ws-toc';
-            wsToc.hidden = true;
-            var wsHeadings = document.querySelectorAll('.mw-parser-output h2, .mw-parser-output h3, #mw-content-text h2, #mw-content-text h3');
-            var wsCount = 0;
-            Array.prototype.forEach.call(wsHeadings, function(h) {
-              var headEl = h.querySelector('.mw-headline') || h;
-              var id = h.id || headEl.id;
-              var text = (headEl.textContent || '').replace(/\\[.*?\\]/g, '').trim();
-              if (!id || !text) return;
-              var a = document.createElement('a');
-              a.setAttribute('href', '#' + encodeURIComponent(id));
-              a.textContent = text;
-              if (h.tagName === 'H3') a.className = 'lv3';
-              wsToc.appendChild(a);
-              wsCount++;
-            });
-            if (wsCount === 0) {
-              var wsEmpty = document.createElement('div');
-              wsEmpty.className = 'ws-toc-empty';
-              wsEmpty.textContent = 'このページに目次はありません';
-              wsToc.appendChild(wsEmpty);
-            }
-            document.body.appendChild(wsBar);
-            document.body.appendChild(wsToc);
-
-            wsTocBtn.addEventListener('click', function(e) {
-              e.preventDefault();
-              e.stopPropagation();
-              wsToc.hidden = !wsToc.hidden;
-            });
-            // 項目タップで閉じる（スクロール自体は既存のアンカーハンドラが担当）
-            wsToc.addEventListener('click', function() { wsToc.hidden = true; });
-            document.addEventListener('click', function(e) {
-              if (!wsToc.hidden && e.target !== wsTocBtn && !wsToc.contains(e.target)) wsToc.hidden = true;
-            });
-          } catch (e) {}
-        </script>
-      `;
-        html = html.replace('</body>', `${script}</body>`);
+        const html = gameFrame(await response.text());
 
         // Important: Ensure no X-Frame-Options or CSP headers block our iframe
         const ct = 'text/html; charset=utf-8';
@@ -778,23 +506,11 @@ async function startServer() {
       }
     } catch (e) {
       console.error('Proxy Error:', e);
-      res.status(500).send('Proxy error');
+      if (!res.headersSent) res.status(502).type('html').send(errorPage('busy'));
     }
   });
 
-  // スタートページ用の完全ランダム記事（難易度指定は廃止：出題は /api/match に一本化）
-  app.get('/api/random', async (_req, res) => {
-    try {
-      const titles = await fetchRandomArticles(1);
-      res.json({ title: titles[0] });
-    } catch (e) {
-      res.status(500).json({ error: 'Failed to fetch random page' });
-    }
-  });
-
-  // Associative pair-draw API
-  app.use('/api', matchRoutes);
-  app.use('/api', poolRoutes);
+  app.use('/api', odaiRoutes);
 
   // 結果共有: エンコード済み結果コードを外部テキストホストに預け、自ドメインの短いID
   // (/r/<prov>.<id>) を発行する。自オリジン短縮を維持しつつURLを短くするための方式。
@@ -986,7 +702,6 @@ async function startServer() {
 
   const shutdown = () => {
     httpServer.close();
-    closeDatabase();
     process.exit(0);
   };
   process.on('SIGTERM', shutdown);

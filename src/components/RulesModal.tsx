@@ -124,7 +124,7 @@ export default function RulesModal({ open, onClose }: { open: boolean; onClose: 
             <p>
               Wikipediaの記事どうしを<b>リンクをクリックして移動</b>していく2人対戦ゲーム。
               同じスタートページから出発して、<b>相手より先に自分のゴール記事にたどり着いた人が勝ち</b>です。
-              ターン交代すると相手からの妨害が始まるので、いかにターン内でゴールに近づくかが大切です。
+              今いるページは二人で共有します。相手の番になると、せっかく近づいたページから相手のゴールの方へ引っぱられます。
             </p>
             <div className="bg-slate-50 rounded-xl border border-gray-200 p-3">
               <Diagram />
@@ -134,8 +134,8 @@ export default function RulesModal({ open, onClose }: { open: boolean; onClose: 
           <section className="space-y-2">
             <SectionTitle icon={Target}>ゴールの決め方</SectionTitle>
             <ul className="list-disc pl-5 space-y-1">
-              <li><b>ペアで出題</b>: 「やさしい / ちょうど良い / 難しい」から、連想距離がちょうど良い記事の組を自動抽選（おすすめ）</li>
-              <li><b>手入力</b>: 各プレイヤーが自分のゴール記事を自由に指定</li>
+              <li><b>おまかせ</b>: 二人とも同じくらいの遠さになるお題を自動で選びます（おすすめ）</li>
+              <li><b>自分たちで決める</b>: それぞれが好きな記事をゴールにできます（「くわしい設定」から）</li>
             </ul>
             <p className="text-xs text-gray-500">相手のゴールは秘密 — 自分のゴールだけが分かる。</p>
           </section>
@@ -147,18 +147,19 @@ export default function RulesModal({ open, onClose }: { open: boolean; onClose: 
             </div>
             <ul className="list-disc pl-5 space-y-1">
               <li>ページ内の<b>リンクをクリック＝1移動</b>。1ターンに動ける回数は設定で決まる（初期: 1ターン目1回 / 以降2回）</li>
-              <li>右上のボタンからターン終了。<b>自分のターン中に自分のゴールへ到達すれば勝利</b></li>
+              <li>動き終わったら「ターン終了」。<b>自分のターン中に自分のゴールへ到達すれば勝利</b></li>
               <li>移動を使い切っても、ターン終了前にゴールページへの移動が可能(大切)</li>
-              <li>操作ミスをした時は<b>「戻る」</b>で1手前に戻れる（ターン内のみ。相手の承認が必要）</li>
-              <li>制限時間を設定すると、時間切れでターン消費</li>
+              <li><b>オウンゴール</b>: 相手のゴールの記事でターンを終えると、相手の勝ちになります</li>
+              <li>操作ミスをした時は<b>「戻る」</b>で1手前に戻れる（ターン内のみ。オンラインでは相手の許可が必要）</li>
+              <li>制限時間をつけると、時間切れで交代またはランダムに移動します</li>
             </ul>
           </section>
 
           <section className="space-y-2">
             <SectionTitle icon={Globe}>オンライン対戦</SectionTitle>
             <ul className="list-disc pl-5 space-y-1">
-              <li><b>Room IDを共有</b>して参加。先に入った2人が対戦、3人目以降は観戦者</li>
-              <li>回線が切れても<b>同じRoom IDで入り直せば途中から再開</b>できます</li>
+              <li><b>招待リンクを送る</b>だけで始められます。先に入った2人が対戦、3人目以降は観戦です</li>
+              <li>回線が切れても<b>同じリンクを開けば途中から再開</b>できます</li>
               <li>「中断」で両者一時停止、「再開」でプレイ再開（セーブはローカル対戦のみ）</li>
             </ul>
           </section>
@@ -167,9 +168,9 @@ export default function RulesModal({ open, onClose }: { open: boolean; onClose: 
             <SectionTitle icon={Lightbulb}>コツ</SectionTitle>
             <ul className="list-disc pl-5 space-y-1">
               <li><b>大きなテーマ（「スポーツ」「日本」など）を経由</b>すると道が開けやすい</li>
-              <li>自分のゴールとはかけ離れた妨害することもOK</li>
-              <li>忘れた時は「目標確認」ボタンを押して自分のゴールを確認できる（相手に見られないよう注意）</li>
-              <li>目標ページの自動抽選はまだ精度が低いので第三者のチェックをすると安心</li>
+              <li>道に迷ったら<b>「ヒント」</b>。ゴールまであと何手かが分かり、近づくリンクを光らせることもできます</li>
+              <li>相手が嫌がりそうな、遠い記事へ飛ばして妨害するのもアリ</li>
+              <li>「自分のゴールを見る」でいつでも確認できます。1台で遊ぶときは相手に見られないように！</li>
             </ul>
           </section>
 

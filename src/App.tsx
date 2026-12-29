@@ -1,13 +1,20 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, Play, RotateCcw, ArrowRight, Trophy, AlertCircle, Eye, EyeOff, Save, Trash2, Dices, Globe, Loader2, HelpCircle, LogOut, Share2 } from 'lucide-react';
+import { Search, Play, RotateCcw, ArrowRight, Trophy, AlertCircle, Eye, EyeOff, Save, Dices, Globe, Loader2, HelpCircle, Lightbulb, LogOut, Share2 } from 'lucide-react';
 import { io, Socket } from 'socket.io-client';
 import ArticleInspector from './components/ArticleInspector';
-import RulesModal, { CreatorLinks } from './components/RulesModal';
+import RulesModal from './components/RulesModal';
+import HomeScreen from './components/HomeScreen';
+import Handoff from './components/Handoff';
+import GoalCard from './components/GoalCard';
+import HintPanel from './components/HintPanel';
 import BackButton from './components/BackButton';
 import SharedResultView from './components/SharedResult';
 import { encodeResult, decodeResult, shareCodeToUrl, isSharedResult, type SharedResult } from './shared/result';
+import { LEVEL_INFO, LEVEL_ORDER, type Level } from './shared/levels';
+import { isPlayableTitle, normalizeTitle } from './shared/title';
+import { isSameArticle, loadArticle, useArticle } from './lib/articles';
 
-type Phase = 'settings' | 'history' | 'setup' | 'confirm' | 'playing' | 'won' | 'online_setup' | 'online_waiting' | 'inspector' | 'result';
+type Phase = 'settings' | 'handoff' | 'history' | 'setup' | 'confirm' | 'playing' | 'won' | 'online_setup' | 'online_waiting' | 'inspector' | 'result';
 
 type HistoryEntry = { title: string; player: 1 | 2 };
 
@@ -38,17 +45,27 @@ interface SavedGame {
   turnHistory: string[];
   globalHistory: HistoryEntry[];
   timeLeft: number;
-
+  hintsOn?: boolean;
 }
 const SAVE_KEY = 'wiki_soccer_save';
+const LEVEL_KEY = 'wiki_soccer_level';
+const RECENT_KEY = 'wiki_soccer_recent_goals';
+const RECORDS_KEY = 'wiki_soccer_past_records';
 
-// ペア抽選の難易度プリセット表示名（帯リテラル・fallbackの'random'にはband名でフォールバック）
-const DIFFICULTY_LABELS: Record<string, string> = {
-  easy: 'やさしい',
-  medium: 'ちょうど良い',
-  hard: '難しい',
-  near: '近すぎ',
-};
+/** 壊れた保存データで画面全体が落ちないように読む */
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    return (JSON.parse(localStorage.getItem(key) ?? 'null') as T | null) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** 口頭でも伝えやすい部屋ID（紛らわしい文字は使わない） */
+function newRoomId(): string {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  return Array.from(crypto.getRandomValues(new Uint8Array(6)), (n) => chars[n % chars.length]).join('');
+}
 
 export default function App() {
   const [phase, setPhase] = useState<Phase>('settings');
@@ -66,9 +83,20 @@ export default function App() {
   const [p2Target, setP2Target] = useState('');
 
   const [isStarting, setIsStarting] = useState(false);
-  const [pairDifficulty, setPairDifficulty] = useState('medium');
+  const [level, setLevelState] = useState<Level>(() => {
+    const saved = localStorage.getItem(LEVEL_KEY);
+    return LEVEL_ORDER.find((l) => l === saved) ?? 'easy';
+  });
+  const setLevel = (l: Level) => {
+    setLevelState(l);
+    localStorage.setItem(LEVEL_KEY, l);
+  };
+  // 自動出題か、自分たちでゴールを入力するか
+  const [goalMode, setGoalMode] = useState<'auto' | 'manual'>('auto');
+  const [hintsOn, setHintsOn] = useState(true);
+  const [showHint, setShowHint] = useState(false);
   const [fetchingPair, setFetchingPair] = useState(false);
-  const [pairStart, setPairStart] = useState<{ a: string; b: string; start: string; band: string; difficulty: string } | null>(null);
+  const [pairStart, setPairStart] = useState<{ a: string; b: string; start: string } | null>(null);
 
   // Game State
   const [currentPlayer, setCurrentPlayer] = useState<1 | 2>(1);
@@ -108,6 +136,15 @@ export default function App() {
   const pageLoadRetries = useRef(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const toastTimer = useRef<number | null>(null);
+  const peekTimer = useRef<number | undefined>(undefined);
+  const p1Info = useArticle(p1Target);
+  const p2Info = useArticle(p2Target);
+  const isGoalOf = (title: string, player: 1 | 2) =>
+    player === 1 ? isSameArticle(title, p1Target, p1Info) : isSameArticle(title, p2Target, p2Info);
+
+  // オンラインの部屋主は、対戦相手がそろった時点でお題を自動で引く
+  const hintsOnRef = useRef(hintsOn);
+  hintsOnRef.current = hintsOn;
 
   // socketハンドラ等の長寿命クロージャから最新状態を読むためのミラー
   const latest = useRef({
@@ -135,7 +172,14 @@ export default function App() {
 
   useEffect(() => {
     setPageLoaded(false);
+    setShowHint(false);
   }, [currentPage]);
+
+  // 手番が変わったら、前の人のゴール表示とヒントを必ず閉じる
+  useEffect(() => {
+    setShowTarget(false);
+    setShowHint(false);
+  }, [currentPlayer, phase]);
 
   // Online Multiplayer Socket Logic
   // ハンドラはsocketの作成時に1度だけ登録し、可変の状態はlatest経由で読む
@@ -149,6 +193,7 @@ export default function App() {
       if (state.movesPhaseN !== undefined) setMovesPhaseN(state.movesPhaseN);
       if (state.turnTimeLimit !== undefined) setTurnTimeLimit(state.turnTimeLimit);
       if (state.moveTimeLimit !== undefined) setMoveTimeLimit(state.moveTimeLimit);
+      if (state.hintsOn !== undefined) setHintsOn(state.hintsOn);
       // ペア抽選値は先に適用し、個別編集(p1Target等)は後に適用＝新しい方が勝つ。
       // サーバー側で無効化された席のエントリは undefined になるため各フィールドを確認
       if (state.pairTargets !== undefined) {
@@ -215,29 +260,31 @@ export default function App() {
     });
 
     socket.on('undo_request', (data: { fromPlayer: 1 | 2 }) => {
+      if (latest.current.myPlayerNum === 'spectator') return;
       setUndoRequest(data);
     });
 
     socket.on('undo_accept', () => {
+      // 観戦者には、このあと届く同期で結果だけが反映される
+      if (latest.current.myPlayerNum === 'spectator') return;
       executeUndo();
       setUndoRequest(null);
     });
 
     socket.on('undo_deny', () => {
+      if (latest.current.myPlayerNum === 'spectator') return;
       setUndoRequest(null);
       showToast('戻るリクエストが拒否されました');
     });
 
     socket.on('sync_records', (records: PastGameRecord[]) => {
       // ルーム履歴で全置換するとローカル対戦の履歴が消えるため id でマージする
-      const local: PastGameRecord[] = JSON.parse(
-        localStorage.getItem('wiki_soccer_past_records') || '[]'
-      );
+      const local = readJson<PastGameRecord[]>(RECORDS_KEY, []);
       const seen = new Set(local.map((r) => r.id));
       const merged = [...local, ...(records || []).filter((r) => r && !seen.has(r.id))]
         .sort((a, b) => Number(b.id) - Number(a.id))
         .slice(0, 50);
-      localStorage.setItem('wiki_soccer_past_records', JSON.stringify(merged));
+      localStorage.setItem(RECORDS_KEY, JSON.stringify(merged));
     });
 
     return () => {
@@ -253,6 +300,20 @@ export default function App() {
       socket.off('undo_accept');
       socket.off('undo_deny');
       socket.off('sync_records');
+    };
+  }, [socket]);
+
+  // ページを離れたら接続をすぐ閉じる。ブラウザがページを裏で保持すると接続だけが残り、
+  // 相手に「切れた」と伝わるまで20秒ほどかかるため。「戻る」で復帰したら席に戻る
+  useEffect(() => {
+    if (!socket) return;
+    const leave = () => socket.disconnect();
+    const comeBack = (e: PageTransitionEvent) => { if (e.persisted) socket.connect(); };
+    window.addEventListener('pagehide', leave);
+    window.addEventListener('pageshow', comeBack);
+    return () => {
+      window.removeEventListener('pagehide', leave);
+      window.removeEventListener('pageshow', comeBack);
     };
   }, [socket]);
 
@@ -273,6 +334,23 @@ export default function App() {
     s.timeout(1500).emit('leave_room', { roomId: r }, () => s.disconnect());
   };
 
+  // 1試合ぶんの状態を白紙に戻す。お題・スタート指定・ready も必ず一緒に消す
+  const resetMatch = () => {
+    setP1Target('');
+    setP2Target('');
+    setPairStart(null);
+    setP1Ready(false);
+    setP2Ready(false);
+    setWinner(null);
+    setCurrentPage('');
+    setGlobalHistory([]);
+    setTurnHistory([]);
+    setMovesMade(0);
+    setTurnCount(1);
+    setCurrentPlayer(1);
+    setTimeLeft(0);
+  };
+
   // オンライン対戦から明示退出してトップへ戻る（相手には player_disconnected が届く）
   const exitOnlineToSettings = () => {
     const { socket: s, roomId: r } = latest.current;
@@ -285,24 +363,15 @@ export default function App() {
     setIsSuspended(false);
     setUndoRequest(null);
     // ルームで同期された設定・対戦状態を初期値へ戻す
-    setP1Target('');
-    setP2Target('');
-    setPairStart(null);
+    resetMatch();
     setCustomStartPage('');
     setStartPageMode('random');
     setMovesPhase1(1);
     setMovesPhaseN(2);
     setTurnTimeLimit(0);
     setMoveTimeLimit(0);
-    setPairDifficulty('medium');
-    setP1Ready(false);
-    setP2Ready(false);
-    setWinner(null);
-    setCurrentPage('');
-    setGlobalHistory([]);
-    setTurnHistory([]);
-    setMovesMade(0);
-    setTurnCount(1);
+    setHintsOn(true);
+    setGoalMode('auto');
     setPhase('settings');
   };
 
@@ -325,7 +394,7 @@ export default function App() {
     if (isJoining) return;
     const raw = idOverride ?? roomId;
     if (!raw || !raw.trim()) {
-      showToast('Room IDを入力してください');
+      showToast('部屋IDを入力してください');
       return;
     }
     setIsJoining(true);
@@ -372,7 +441,7 @@ export default function App() {
     });
     newSocket.on('room_full', () => {
       window.clearTimeout(joinTimeout);
-      showToast('ルームが満員です');
+      showToast('この部屋は満員です');
       newSocket.disconnect();
       setSocket(null);
       setIsJoining(false);
@@ -421,6 +490,7 @@ export default function App() {
             movesPhaseN: cur.movesPhaseN,
             turnTimeLimit: cur.turnTimeLimit,
             moveTimeLimit: cur.moveTimeLimit,
+            hintsOn: hintsOnRef.current,
             phase: 'setup',
             p1Ready: false,
             p2Ready: false
@@ -522,99 +592,143 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToastMessage(null), 4000);
   };
 
-  // ゴールの妥当性: 名前空間不可・両者不一致・スタートと不一致
-  const validateTargets = (): string | null => {
-    if (p1Target.includes(':') || p2Target.includes(':')) {
-      return '「:」を含むページ（名前空間）はゴールに使えません';
+  /** 入力されたゴールを正式な記事名にそろえる。使えない場合は理由を表示して null */
+  const resolveGoal = async (raw: string, who: string): Promise<string | null> => {
+    const typed = normalizeTitle(raw);
+    if (!typed) {
+      showToast(`${who}のゴールを入力してください`);
+      return null;
     }
-    if (p1Target === p2Target) return '両プレイヤーの目標が同じです';
-    if (startPageMode === 'custom' && customStartPage) {
-      if (customStartPage.includes(':')) return '「:」を含むページはスタートに使えません';
-      if (customStartPage === p1Target || customStartPage === p2Target) {
-        return 'スタートページと目標が同じです';
+    if (!isPlayableTitle(typed)) {
+      showToast(`${who}: このページはゴールに使えません`);
+      return null;
+    }
+    try {
+      const info = await loadArticle(typed);
+      if (!info.exists) {
+        showToast(`${who}: 「${typed}」という記事はありません。候補から選んでください`);
+        return null;
       }
+      if (info.disambiguation) {
+        showToast(`${who}: 「${info.title}」は意味が複数あるページです。もう少し具体的に指定してください`);
+        return null;
+      }
+      return info.title;
+    } catch {
+      return typed; // 確認できないだけなら入力を尊重して続ける
     }
-    return null;
   };
 
-  const handleReady = (player: 1 | 2) => {
-    const target = player === 1 ? p1Target : p2Target;
-    const other = player === 1 ? p2Target : p1Target;
-    if (!target) return showToast('目標ページを設定してください');
-    if (target.includes(':')) return showToast('「:」を含むページはゴールに使えません');
-    if (other && target === other) return showToast('相手と同じ目標は設定できません');
-    if (player === 1) {
+  // オンライン: 自分のゴールを確定する
+  const handleReady = async (player: 1 | 2) => {
+    if (isStarting) return;
+    setIsStarting(true);
+    try {
+      const goal = await resolveGoal(player === 1 ? p1Target : p2Target, 'あなた');
+      if (!goal) return;
+      const now = latest.current;
+      if (goal === (player === 1 ? now.p2Target : now.p1Target)) {
+        showToast('相手と同じゴールは使えません。別の記事にしてください');
+        return;
+      }
+      if (player === 1) {
+        setP1Target(goal);
+        setP1Ready(true);
+        emitStateUpdate({ p1Ready: true, p1Target: goal });
+      } else {
+        setP2Target(goal);
+        setP2Ready(true);
+        emitStateUpdate({ p2Ready: true, p2Target: goal });
+      }
+    } finally {
+      setIsStarting(false);
+    }
+  };
+
+  // 二人とも準備できたら部屋主が確認画面へ進める（同時に押しても取りこぼさない）
+  useEffect(() => {
+    if (isOnline && myPlayerNum === 1 && phase === 'setup' && p1Ready && p2Ready) {
+      setPhase('confirm');
+      emitStateUpdate({ phase: 'confirm' });
+    }
+  }, [isOnline, myPlayerNum, phase, p1Ready, p2Ready]);
+
+  // 1台で遊ぶとき、入力した二人のゴールを確定する
+  const handleLocalReady = async () => {
+    if (isStarting) return;
+    setIsStarting(true);
+    try {
+      const a = await resolveGoal(p1Target, 'Player 1');
+      if (!a) return;
+      const b = await resolveGoal(p2Target, 'Player 2');
+      if (!b) return;
+      if (a === b) {
+        showToast('二人のゴールが同じです。どちらかを変えてください');
+        return;
+      }
+      setP1Target(a);
+      setP2Target(b);
       setP1Ready(true);
-      if (isOnline && socket && roomId) {
-        socket.emit('sync_state', { roomId, state: { p1Ready: true, p1Target } });
-      }
-      if (p2Ready) {
-        setPhase('confirm');
-        if (isOnline && socket && roomId) {
-          socket.emit('sync_state', { roomId, state: { phase: 'confirm' } });
-        }
-      }
-    } else {
       setP2Ready(true);
-      if (isOnline && socket && roomId) {
-        socket.emit('sync_state', { roomId, state: { p2Ready: true, p2Target } });
-      }
-      if (p1Ready) {
-        setPhase('confirm');
-        if (isOnline && socket && roomId) {
-          socket.emit('sync_state', { roomId, state: { phase: 'confirm' } });
-        }
-      }
+      setPhase('confirm');
+    } finally {
+      setIsStarting(false);
     }
   };
 
-  const handleLocalReady = () => {
-    if (!p1Target || !p2Target) {
-      showToast('両プレイヤーの目標を設定してください');
-      return;
-    }
-    const err = validateTargets();
-    if (err) {
-      showToast(err);
-      return;
-    }
-    setP1Ready(true);
-    setP2Ready(true);
-    setPhase('confirm');
-  };
-
-  const fetchTrueRandom = async (): Promise<string> => {
-    const res = await fetch('/api/random');
+  /** 二人から同じくらい遠いスタート記事を選ぶ */
+  const fetchFairStart = async (a: string, b: string): Promise<string> => {
+    const res = await fetch(`/api/start?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.title) {
-      throw new Error('random fetch failed');
-    }
+    if (!res.ok || !data.title) throw new Error('start fetch failed');
     return data.title;
   };
 
-  // 連想ペア出題: /api/match で両者のゴールをまとめて抽選
-  const fetchPairTargets = async () => {
+  /** 模擬対戦で確認済みのお題（二人のゴールとスタート）を1つ引く */
+  const drawPair = async (l: Level = level): Promise<boolean> => {
     setFetchingPair(true);
     try {
-      const res = await fetch(`/api/match?difficulty=${encodeURIComponent(pairDifficulty)}`);
+      const recent = readJson<string[]>(RECENT_KEY, []);
+      const res = await fetch(`/api/match?difficulty=${l}&avoid=${encodeURIComponent(recent.join('|'))}`);
       const data = await res.json();
-      if (!res.ok) {
-        showToast(data.error || 'ペアの取得に失敗しました');
-        return;
-      }
+      if (!res.ok) throw new Error(data.error);
+      localStorage.setItem(RECENT_KEY, JSON.stringify([data.a, data.b, ...recent].slice(0, 24)));
       setP1Target(data.a);
       setP2Target(data.b);
-      setPairStart(data.start ? { a: data.a, b: data.b, start: data.start, band: data.band, difficulty: data.difficulty } : null);
-      if (data.fallback && data.message) showToast(data.message);
-      if (isOnline && socket && roomId) {
-        socket.emit('sync_state', { roomId, state: { pairTargets: { a: data.a, b: data.b } } });
-      }
+      setPairStart({ a: data.a, b: data.b, start: data.start });
+      setP1Ready(false);
+      setP2Ready(false);
+      emitStateUpdate({ pairTargets: { a: data.a, b: data.b }, p1Ready: false, p2Ready: false });
+      return true;
     } catch {
-      showToast('ペアの取得に失敗しました');
+      showToast('お題を用意できませんでした。通信を確認して、もう一度お試しください');
+      return false;
     } finally {
       setFetchingPair(false);
     }
   };
+
+  const startLocal = async () => {
+    if (startPageMode === 'custom' && !isPlayableTitle(normalizeTitle(customStartPage))) {
+      showToast('スタート記事を指定してください');
+      return;
+    }
+    setWinner(null);
+    if (goalMode === 'manual') {
+      setP1Ready(false);
+      setP2Ready(false);
+      setPhase('setup');
+    } else if (await drawPair()) {
+      setPhase('handoff');
+    }
+  };
+
+  // オンラインの部屋主は、相手がそろったらお題を自動で引く（各自で書き換えもできる）
+  useEffect(() => {
+    if (isOnline && myPlayerNum === 1 && phase === 'setup' && goalMode === 'auto' && !p1Target && !fetchingPair) {
+      void drawPair();
+    }
+  }, [isOnline, myPlayerNum, phase, goalMode, p1Target]);
 
   // 有効な移動先リンク(ns=0)が1件も無いページは対戦が詰むため弾く
   const pageHasLinks = async (title: string): Promise<boolean> => {
@@ -630,13 +744,9 @@ export default function App() {
   };
 
   const startGame = async () => {
+    if (isStarting) return;
     if (!p1Target || !p2Target) {
-      showToast('目標ページを設定してください');
-      return;
-    }
-    const targetErr = validateTargets();
-    if (targetErr) {
-      showToast(targetErr);
+      showToast('ゴールがまだ決まっていません');
       return;
     }
 
@@ -644,21 +754,21 @@ export default function App() {
     try {
       let startPage = '';
       if (startPageMode === 'custom' && customStartPage) {
-        if (!(await pageHasLinks(customStartPage))) {
-          showToast('スタートページが存在しないか有効なリンクがありません');
+        startPage = await loadArticle(customStartPage).then((i) => (i.exists ? i.title : ''), () => normalizeTitle(customStartPage));
+        if (!startPage || !(await pageHasLinks(startPage))) {
+          showToast('スタート記事が見つからないか、リンクがありません。別の記事にしてください');
           return;
         }
-        startPage = customStartPage;
+        if (isGoalOf(startPage, 1) || isGoalOf(startPage, 2)) {
+          showToast('スタートとゴールが同じ記事です。どちらかを変えてください');
+          return;
+        }
       } else if (pairStart && pairStart.a === p1Target && pairStart.b === p2Target) {
         startPage = pairStart.start;
       } else {
-        startPage = await fetchTrueRandom();
+        startPage = await fetchFairStart(p1Target, p2Target);
       }
-      // スタートがゴールと一致、または移動先が無いページなら引き直す
-      if (startPage === p1Target || startPage === p2Target || !(await pageHasLinks(startPage))) {
-        startPage = await fetchTrueRandom();
-      }
-      
+
       const initialTimeLeft = turnTimeLimit > 0 ? turnTimeLimit : moveTimeLimit;
       setCurrentPage(startPage);
       setGlobalHistory([{ title: startPage, player: 1 }]);
@@ -680,6 +790,7 @@ export default function App() {
         winner: null,
         timeLeft: initialTimeLeft,
         phase: 'playing',
+        hintsOn,
         // pairTargets経由で共有しておくと、途中復帰したプレイヤーが
         // 自分のゴールも正しく復元できる（単独キーは自分の入力欄を守るためフィルタされる）
         pairTargets: { a: p1Target, b: p2Target },
@@ -687,9 +798,37 @@ export default function App() {
         p2Target
       });
     } catch (e) {
-      showToast('ランダム記事の取得に失敗しました');
+      showToast('スタート記事を用意できませんでした。もう一度お試しください');
     } finally {
       setIsStarting(false);
+    }
+  };
+
+  const finishGame = (won: 1 | 2, history: HistoryEntry[], page: string) => {
+    isFiringRandomMove.current = false;
+    randomMoveRetries.current = 0;
+    setToastMessage(null); // 結果の上に古いお知らせを残さない
+    setGlobalHistory(history);
+    setWinner(won);
+    setPhase('won');
+    localStorage.removeItem(SAVE_KEY);
+    setHasSaveData(false);
+
+    const record: PastGameRecord = {
+      id: Date.now().toString(),
+      date: new Date().toLocaleString(),
+      winner: won,
+      p1Target,
+      p2Target,
+      history,
+      startPage: history[0]?.title ?? page,
+    };
+    localStorage.setItem(RECORDS_KEY, JSON.stringify([record, ...readJson<PastGameRecord[]>(RECORDS_KEY, [])].slice(0, 50)));
+
+    // サーバーは「終局後」の記録しか受け付けないので、必ず終局を先に伝える
+    emitStateUpdate({ currentPage: page, globalHistory: history, winner: won, phase: 'won' });
+    if (isOnline && socket && roomId) {
+      socket.emit('sync_record', { roomId, record });
     }
   };
 
@@ -704,61 +843,28 @@ export default function App() {
       return;
     }
 
-    let decodedTitle = '';
-    try {
-      decodedTitle = decodeURIComponent(rawTitle).replace(/_/g, ' ');
-    } catch(e) {
-      decodedTitle = rawTitle.replace(/_/g, ' ');
-    }
+    const decodedTitle = normalizeTitle(rawTitle);
 
-    // Skip self-referencing links (link to current page) to prevent undo issues
+    // 今いる記事へのリンクは移動に数えない
     if (decodedTitle === currentPage) {
       return;
     }
-    
-    // Win condition check - ALWAYS allows navigation if it's the target page!
-    if (decodedTitle === currentTarget) {
-      isFiringRandomMove.current = false;
-      randomMoveRetries.current = 0;
-      setCurrentPage(decodedTitle);
+
+    // ゴールへのリンクは、移動回数を使い切っていても・別名のリンクでも必ず踏める
+    if (isGoalOf(decodedTitle, currentPlayer)) {
       setNavCounter(c => c + 1);
-      
-      const finalHistory: HistoryEntry[] = [...globalHistory, { title: decodedTitle, player: currentPlayer }];
-      setGlobalHistory(finalHistory);
-      setWinner(currentPlayer);
-      setPhase('won');
-      localStorage.removeItem(SAVE_KEY);
-      setHasSaveData(false);
-      
-      // Save past record
-      const record: PastGameRecord = {
-        id: Date.now().toString(),
-        date: new Date().toLocaleString(),
-        winner: currentPlayer,
-        p1Target,
-        p2Target,
-        history: finalHistory,
-        startPage: globalHistory[0]?.title ?? currentPage
-      };
-      const pastRecords = JSON.parse(localStorage.getItem('wiki_soccer_past_records') || '[]');
-      const newRecords = [record, ...pastRecords].slice(0, 50);
-      localStorage.setItem('wiki_soccer_past_records', JSON.stringify(newRecords));
-      
-      if (isOnline && socket && roomId) {
-        socket.emit('sync_record', { roomId, record });
-      }
-      
-      emitStateUpdate({ currentPage: decodedTitle, globalHistory: finalHistory, winner: currentPlayer, phase: 'won' });
+      setCurrentPage(currentTarget);
+      finishGame(currentPlayer, [...globalHistory, { title: currentTarget, player: currentPlayer }], currentTarget);
       return;
     }
     
     // Normal limit check (if not winning)
     if (movesMade >= maxMoves) {
-      showToast(`「${decodedTitle}」は目標のページではありません！`);
+      showToast(`「${decodedTitle}」はゴールではありません。「ターン終了」を押してください`);
       return;
     }
 
-// Normal move
+    // Normal move
     setCurrentPage(decodedTitle);
     setMovesMade(m => m + 1);
     setNavCounter(c => c + 1);
@@ -787,16 +893,26 @@ export default function App() {
       if (e.data.type === 'WIKI_LINK_CLICK') {
         handleLinkClick(e.data.title);
       } else if (e.data.type === 'WIKI_PAGE_INFO') {
-        // iframeが表示している正規タイトル。リダイレクト吸収で着地した場合も勝利にする
-        let canon = '';
-        try {
-          canon = decodeURIComponent(String(e.data.title || '')).replace(/_/g, ' ');
-        } catch {
-          canon = String(e.data.title || '').replace(/_/g, ' ');
+        // 別名のリンクで着地した場合も、正式名がゴールなら勝ちにする（判定は手番の人の画面だけ）
+        const canon = normalizeTitle(String(e.data.title || ''));
+        const myTurn = !isOnline || myPlayerNum === currentPlayer;
+        if (canon && canon !== currentPage && phase === 'playing' && myTurn && isGoalOf(canon, currentPlayer)) {
+          handleLinkClick(canon);
         }
-        if (canon && canon !== currentPage && phase === 'playing' && canon === currentTarget) {
-          handleLinkClick(encodeURIComponent(canon));
+      } else if (e.data.type === 'WIKI_LINK_BLOCKED') {
+        if (phase === 'playing') showToast('そのリンクは使えません（日本語版の記事だけ移動できます）');
+      } else if (e.data.type === 'WIKI_RELOAD') {
+        setNavCounter(c => c + 1);
+      } else if (e.data.type === 'WIKI_PAGE_ERROR') {
+        // 存在しない記事に入ってしまったら、その1手はなかったことにする
+        if (e.data.kind === 'missing' && phase === 'playing' && turnHistory.length > 1 && (!isOnline || myPlayerNum === currentPlayer)) {
+          showToast('記事が見つからなかったので、1つ前に戻しました');
+          executeUndo();
         }
+      } else if (e.data.type === 'HINT_RESULT') {
+        setShowHint(false);
+        if (!e.data.title) showToast('ページの中にリンクが見つかりませんでした');
+        else showToast(e.data.left === 0 ? 'このリンクがゴールです！' : `光っている「${e.data.label || e.data.title}」が近道です`);
       } else if (e.data.type === 'WIKI_SCROLL' && isOnline && myPlayerNum === currentPlayer) {
         socket?.emit('sync_scroll', { roomId, scrollY: e.data.scrollY });
       } else if (e.data.type === 'WIKI_CURSOR' && isOnline && myPlayerNum === currentPlayer) {
@@ -805,14 +921,7 @@ export default function App() {
         // 自動移動の発射に対する応答のみ処理（遅延到着の古い応答で勝手に動かない）
         if (!isFiringRandomMove.current) return;
         isFiringRandomMove.current = false;
-        let randomTitle = '';
-        if (e.data.title) {
-          try {
-            randomTitle = decodeURIComponent(e.data.title).replace(/_/g, ' ');
-          } catch {
-            randomTitle = String(e.data.title).replace(/_/g, ' ');
-          }
-        }
+        const randomTitle = normalizeTitle(String(e.data.title || ''));
         if (randomTitle && randomTitle !== currentPage) {
           randomMoveRetries.current = 0;
           handleLinkClick(e.data.title);
@@ -833,7 +942,7 @@ export default function App() {
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [movesMade, maxMoves, currentTarget, currentPlayer, phase, isOnline, myPlayerNum, socket, roomId, currentPage, isSuspended, peerLeft, globalHistory, turnHistory]);
+  }, [movesMade, maxMoves, currentTarget, currentPlayer, phase, isOnline, myPlayerNum, socket, roomId, currentPage, isSuspended, peerLeft, globalHistory, turnHistory, p1Info, p2Info]);
 
   const handleEndTurn = () => {
     isFiringRandomMove.current = false;
@@ -841,6 +950,11 @@ export default function App() {
     if (isOnline && myPlayerNum !== currentPlayer) return;
     if (isSuspended || peerLeft) return;
     const nextPlayer = currentPlayer === 1 ? 2 : 1;
+    // 相手のゴールの上で手番を終えたらオウンゴール
+    if (isGoalOf(currentPage, nextPlayer)) {
+      finishGame(nextPlayer, globalHistory, currentPage);
+      return;
+    }
     const newTimeLeft = turnTimeLimit > 0 ? turnTimeLimit : moveTimeLimit;
     setCurrentPlayer(nextPlayer);
     setTurnCount(c => c + 1);
@@ -885,7 +999,7 @@ export default function App() {
     }, 1000);
 
     return () => clearTimeout(timerId);
-  }, [timeLeft, phase, turnTimeLimit, moveTimeLimit, currentPage, currentPlayer, isSuspended, peerLeft, movesMade, maxMoves, pageLoaded]);
+  }, [timeLeft, phase, turnTimeLimit, moveTimeLimit, currentPage, currentPlayer, isSuspended, peerLeft, movesMade, maxMoves, pageLoaded, p1Info, p2Info]);
 
   // プロキシ応答なしでページがいつまでも読めないときの再読み込み
   useEffect(() => {
@@ -971,7 +1085,8 @@ export default function App() {
       currentPage,
       turnHistory,
       globalHistory,
-      timeLeft
+      timeLeft,
+      hintsOn
     };
     localStorage.setItem(SAVE_KEY, JSON.stringify(stateToSave));
     setHasSaveData(true);
@@ -983,8 +1098,10 @@ export default function App() {
       setPeerLeft(false);
       setMyPlayerNum(null);
     }
+    // 保存した試合の残りが次の新しい試合に混ざらないようにする
+    resetMatch();
     setPhase('settings');
-    showToast('ゲームを保存して中断しました');
+    showToast('保存しました。「続きから遊ぶ」で再開できます');
   };
 
   const loadGame = () => {
@@ -1007,6 +1124,7 @@ export default function App() {
         setTurnHistory(state.turnHistory);
         setGlobalHistory((state.globalHistory || []).map(entry => typeof entry === 'string' ? { title: entry, player: 1 } : entry));
         setTimeLeft(state.timeLeft);
+        setHintsOn(state.hintsOn ?? true);
         setNavCounter(c => c + 1);
         setPhase(state.phase);
       } catch(e) {
@@ -1020,31 +1138,25 @@ export default function App() {
     setHasSaveData(false);
   };
 
+  const isSpectator = myPlayerNum === 'spectator';
+
+  const renderView = () => {
   // 共有結果の閲覧画面 (?r= で開いたとき)
   if (phase === 'result' && sharedResult) {
     const r = sharedResult;
     return (
-      <>
       <SharedResultView
         result={r}
         onPlaySame={() => {
-          // 同じスタート・目標でローカル対戦を開始（/r/ や ?r= パスを消す）
+          // 同じスタート・ゴールで1台対戦を始める（/r/ や ?r= パスを消す）
           window.history.replaceState(null, '', '/');
           setSharedResult(null);
-          setStartPageMode('custom');
-          setCustomStartPage(r.s);
+          resetMatch();
           setP1Target(r.g[0]);
           setP2Target(r.g[1]);
-          setPairStart(null);
+          setPairStart({ a: r.g[0], b: r.g[1], start: r.s });
           setP1Ready(true);
           setP2Ready(true);
-          setWinner(null);
-          setCurrentPage('');
-          setGlobalHistory([]);
-          setTurnHistory([]);
-          setMovesMade(0);
-          setTurnCount(1);
-          setTimeLeft(0);
           setPhase('confirm');
         }}
         onExit={() => {
@@ -1054,37 +1166,50 @@ export default function App() {
         }}
         onToast={showToast}
       />
-      {toastMessage && (
-        <div className="fixed top-6 left-1/2 -translate-x-1/2 z-50 animate-in fade-in slide-in-from-top-4">
-          <div className="bg-gray-900 text-white px-6 py-3 rounded-full shadow-xl flex items-center gap-2 font-medium">
-            <AlertCircle className="w-5 h-5 text-red-400" />
-            {toastMessage}
-          </div>
-        </div>
-      )}
-      </>
     );
   }
 
   // Setup View Array
   if (phase === 'settings') {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-        <div className="max-w-md w-full bg-white rounded-2xl shadow-xl">
-          <div className="p-6 text-white text-center bg-gray-900 rounded-t-2xl">
-            <h1 className="text-3xl font-bold mb-2">Wikipedia Soccer</h1>
-            <p className="text-white/90">ゲーム設定</p>
-          </div>
-          
-          <div className="p-6 space-y-6">
+      <HomeScreen
+        level={level}
+        onLevel={setLevel}
+        onLocal={startLocal}
+        onOnline={() => setPhase('online_setup')}
+        busy={fetchingPair}
+        canResume={hasSaveData}
+        onResume={loadGame}
+        onClearSave={clearSave}
+        hasHistory={readJson<PastGameRecord[]>(RECORDS_KEY, []).length > 0}
+        onHistory={() => setPhase('history')}
+        onOdai={() => setPhase('inspector')}
+        onRules={() => setShowRules(true)}
+      >
             <div className="space-y-3">
-              <label className="block text-sm font-bold text-gray-700">スタートページ</label>
+              <span className="block text-sm font-bold text-gray-700">ゴール記事</span>
+              <div className="flex gap-2">
+                {([['auto', 'おまかせ'], ['manual', '自分たちで決める']] as const).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    onClick={() => setGoalMode(mode)}
+                    aria-pressed={goalMode === mode}
+                    className={`flex-1 py-2 px-3 text-sm font-bold rounded-lg border ${goalMode === mode ? 'bg-gray-900 border-gray-900 text-white' : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <label className="block text-sm font-bold text-gray-700">スタート記事</label>
               <div className="flex gap-2">
                 <button
                   onClick={() => setStartPageMode('random')}
                   className={`flex-1 py-2 px-3 text-sm font-bold rounded-lg border ${startPageMode === 'random' ? 'bg-gray-900 border-gray-900 text-white' : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'}`}
                 >
-                  ランダム
+                  おまかせ
                 </button>
                 <button
                   onClick={() => setStartPageMode('custom')}
@@ -1159,92 +1284,23 @@ export default function App() {
               </p>
             </div>
 
-            <div className="flex gap-2">
-              <button
-                onClick={() => {
-                  if (startPageMode === 'custom') {
-                    if (!customStartPage) {
-                      showToast('スタートページを指定してください');
-                      return;
-                    }
-                    if (customStartPage.includes(':')) {
-                      showToast('「:」を含むページ（名前空間）はスタートに使えません');
-                      return;
-                    }
-                  }
-                  if (p1Ready && p2Ready) {
-                    setPhase('confirm');
-                  } else {
-                    setPhase('setup');
-                  }
-                }}
-                className="flex-1 py-3 px-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-lg transition-colors"
-              >
-                {p1Ready && p2Ready ? '保存して戻る' : 'ローカル対戦'}
-              </button>
-              <button
-                onClick={() => setPhase('online_setup')}
-                className="flex-1 py-3 px-4 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-lg transition-colors flex items-center justify-center gap-2"
-              >
-                <Globe className="w-5 h-5"/> オンライン対戦
-              </button>
-            </div>
+            <label className="flex items-center justify-between text-sm font-bold text-gray-700 cursor-pointer">
+              ヒントを使えるようにする
+              <input type="checkbox" checked={hintsOn} onChange={e => setHintsOn(e.target.checked)} className="w-5 h-5 accent-emerald-600" />
+            </label>
+      </HomeScreen>
+    );
+  }
 
-            {hasSaveData && (
-              <div className="pt-4 border-t border-gray-200">
-                <button
-                  onClick={loadGame}
-                  className="w-full py-3 px-4 bg-green-600 hover:bg-green-700 text-white font-bold rounded-xl shadow-lg transition-colors flex items-center justify-center gap-2"
-                >
-                  <Play className="w-5 h-5"/> 続きから遊ぶ
-                </button>
-                <button
-                  onClick={() => {
-                    if(window.confirm('セーブデータを削除しますか？')) clearSave();
-                  }}
-                  className="w-full mt-3 py-2 px-4 text-sm text-gray-500 hover:text-red-600 font-bold transition-colors flex items-center justify-center gap-1.5"
-                >
-                  <Trash2 className="w-4 h-4"/> データを消去
-                </button>
-              </div>
-            )}
-            
-            <button
-              onClick={() => setPhase('inspector')}
-              className="w-full mt-3 py-3 px-4 bg-white border-2 border-gray-200 text-gray-700 font-bold rounded-xl shadow-sm hover:bg-gray-50 flex items-center justify-center gap-2 transition-colors"
-            >
-              ゴールプール内訳を見る
-            </button>
-
-            {localStorage.getItem('wiki_soccer_past_records') && (
-              <button
-                onClick={() => setPhase('history')}
-                className="w-full mt-3 py-3 px-4 bg-white border-2 border-gray-200 text-gray-700 font-bold rounded-xl shadow-sm hover:bg-gray-50 flex items-center justify-center gap-2 transition-colors"
-              >
-                プレイ履歴を見る
-              </button>
-            )}
-
-            <button
-              onClick={() => setShowRules(true)}
-              className="w-full mt-3 py-3 px-4 bg-amber-50 border-2 border-amber-200 text-amber-700 font-bold rounded-xl shadow-sm hover:bg-amber-100 flex items-center justify-center gap-2 transition-colors"
-            >
-              <HelpCircle className="w-5 h-5" /> 遊び方・ルール
-            </button>
-
-            <div className="pt-4">
-              <CreatorLinks />
-            </div>
-            
-            {toastMessage && (
-              <div className="p-3 bg-red-100 text-red-800 rounded-lg text-sm text-center font-medium animate-in fade-in">
-                {toastMessage}
-              </div>
-            )}
-          </div>
-        </div>
-        <RulesModal open={showRules} onClose={() => setShowRules(false)} />
-      </div>
+  if (phase === 'handoff') {
+    return (
+      <Handoff
+        goals={[p1Target, p2Target]}
+        starting={isStarting}
+        onStart={startGame}
+        onRedraw={() => void drawPair()}
+        onBack={() => { resetMatch(); setPhase('settings'); }}
+      />
     );
   }
 
@@ -1253,7 +1309,7 @@ export default function App() {
       return (
         <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center gap-6 p-4">
           <div className="text-xl font-bold text-gray-600 animate-pulse">プレイヤーの設定を待っています...</div>
-          <BackButton onClick={exitOnlineToSettings} label="ルームを退出してトップへ" />
+          <BackButton onClick={exitOnlineToSettings} label="部屋を出る" />
         </div>
       );
     }
@@ -1267,47 +1323,38 @@ export default function App() {
         <div className="max-w-md w-full bg-white rounded-2xl shadow-xl">
           <div className="p-6 text-white text-center bg-gray-900 rounded-t-2xl">
             <h1 className="text-3xl font-bold mb-2">Wikipedia Soccer</h1>
-            <p className="text-white/90">目標ページの設定</p>
+            <p className="text-white/90">{isOnline ? 'あなたのゴールを確認' : 'ゴール記事を決める'}</p>
           </div>
           
           <div className="p-6 space-y-6">
-            <div className="bg-orange-50 text-orange-800 p-4 rounded-xl text-sm font-medium border border-orange-200">
-              <AlertCircle className="w-5 h-5 mb-2 inline-block mr-1" />
-              対戦相手には画面が見えないようにしてください！
-            </div>
-
-            {isP1 && (
-              <div className="p-4 rounded-xl border border-purple-200 bg-purple-50 space-y-2">
-                <label className="block text-sm font-bold text-purple-700">ペアで出題（連想距離が丁度良い組み合わせ）</label>
-                <div className="flex gap-2">
-                  <select
-                    value={pairDifficulty}
-                    onChange={(e) => setPairDifficulty(e.target.value)}
-                    className="flex-1 px-2 py-2 border border-purple-300 rounded-lg text-sm bg-white font-medium"
-                  >
-                    <option value="easy">やさしい</option>
-                    <option value="medium">ちょうど良い</option>
-                    <option value="hard">難しい（遠いが届く）</option>
-                    <option value="near">近すぎ（早い者勝ち）</option>
-                  </select>
-                  <button
-                    onClick={fetchPairTargets}
-                    disabled={fetchingPair}
-                    className="px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-lg text-sm disabled:opacity-50 flex items-center gap-1"
-                  >
-                    {fetchingPair ? <Loader2 className="w-4 h-4 animate-spin" /> : <Dices className="w-4 h-4" />}
-                    抽選
-                  </button>
-                </div>
-                {pairStart && (
-                  <p className="text-xs text-purple-600">
-                    {pairStart.band === 'random'
-                      ? 'プール未構築のためランダム抽選（デプロイ/DB取得を確認）'
-                      : `${DIFFICULTY_LABELS[pairStart.difficulty] ?? pairStart.band}帯で抽選`}
-                    {pairStart.difficulty === 'hard' && pairStart.band === 'ideal' ? '（hard候補なし→ちょうど良い帯に退避）' : ''} / 対称スタート候補: {pairStart.start}（ランダム開始時に使用）
-                  </p>
-                )}
+            {!isOnline && (
+              <div className="bg-orange-50 text-orange-800 p-4 rounded-xl text-sm font-medium border border-orange-200">
+                <AlertCircle className="w-5 h-5 inline-block mr-1" />
+                自分のゴールを入力するときは、相手に画面を見せないでください
               </div>
+            )}
+
+            {isOnline && myPlayerNum === 1 && (
+              <div className="flex gap-2">
+                <select
+                  value={level}
+                  aria-label="むずかしさ"
+                  onChange={(e) => { const l = e.target.value as Level; setLevel(l); void drawPair(l); }}
+                  className="flex-1 min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm bg-white font-bold"
+                >
+                  {LEVEL_ORDER.map((l) => <option key={l} value={l}>{LEVEL_INFO[l].label}（{LEVEL_INFO[l].note}）</option>)}
+                </select>
+                <button
+                  onClick={() => void drawPair()}
+                  disabled={fetchingPair}
+                  className="flex-none whitespace-nowrap px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-800 font-bold rounded-lg text-sm disabled:opacity-50 flex items-center gap-1"
+                >
+                  {fetchingPair ? <Loader2 className="w-4 h-4 animate-spin" /> : <Dices className="w-4 h-4" />} 別のお題
+                </button>
+              </div>
+            )}
+            {isOnline && myPlayerNum === 2 && !p2Target && goalMode === 'auto' && (
+              <p className="text-center font-bold text-gray-500 py-6">お題を用意しています…</p>
             )}
 
             {showLocalTabs && (
@@ -1331,7 +1378,7 @@ export default function App() {
               <div className={`p-4 rounded-xl border ${p1Ready ? 'bg-gray-100 border-gray-200 opacity-70' : 'bg-red-50 border-red-100'}`}>
                 <div className="flex justify-between items-center mb-1">
                   <label className="block text-sm font-bold text-red-700">
-                    Player 1 の目標
+                    Player 1
                   </label>
                 </div>
                 {p1Ready ? (
@@ -1350,21 +1397,17 @@ export default function App() {
                     </button>
                   </div>
                 ) : (
-                  <>
-                    <WikiAutocomplete
-                      value={p1Target}
-                      onChange={setP1Target}
-                      placeholder="例: 織田信長"
-                    />
-
-                  </>
+                  isOnline && goalMode === 'auto'
+                    ? p1Target && <GoalCard title={p1Target} player={1} />
+                    : <WikiAutocomplete value={p1Target} onChange={setP1Target} placeholder="例: 織田信長" />
                 )}
                 {isOnline && !p1Ready && (
                   <button
-                    onClick={() => handleReady(1)}
-                    className="w-full mt-3 py-2 px-4 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg"
+                    onClick={() => void handleReady(1)}
+                    disabled={!p1Target || isStarting || fetchingPair}
+                    className="disabled:opacity-50 w-full mt-3 py-2 px-4 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg"
                   >
-                    設定完了
+                    準備OK
                   </button>
                 )}
               </div>
@@ -1374,7 +1417,7 @@ export default function App() {
               <div className={`p-4 rounded-xl border ${p2Ready ? 'bg-gray-100 border-gray-200 opacity-70' : 'bg-blue-50 border-blue-100'}`}>
                 <div className="flex justify-between items-center mb-1">
                   <label className="block text-sm font-bold text-blue-700">
-                    Player 2 の目標
+                    Player 2
                   </label>
                 </div>
                 {p2Ready ? (
@@ -1393,21 +1436,17 @@ export default function App() {
                     </button>
                   </div>
                 ) : (
-                  <>
-                    <WikiAutocomplete
-                      value={p2Target}
-                      onChange={setP2Target}
-                      placeholder="例: 織田信長"
-                    />
-
-                  </>
+                  isOnline && goalMode === 'auto'
+                    ? p2Target && <GoalCard title={p2Target} player={2} />
+                    : <WikiAutocomplete value={p2Target} onChange={setP2Target} placeholder="例: 織田信長" />
                 )}
                 {isOnline && !p2Ready && (
                   <button
-                    onClick={() => handleReady(2)}
-                    className="w-full mt-3 py-2 px-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg"
+                    onClick={() => void handleReady(2)}
+                    disabled={!p2Target || isStarting || fetchingPair}
+                    className="disabled:opacity-50 w-full mt-3 py-2 px-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg"
                   >
-                    設定完了
+                    準備OK
                   </button>
                 )}
               </div>
@@ -1416,10 +1455,10 @@ export default function App() {
             {!isOnline && (
               <button
                 onClick={handleLocalReady}
-                disabled={!p1Target || !p2Target}
+                disabled={!p1Target || !p2Target || isStarting}
                 className="w-full py-3 px-4 bg-gray-900 hover:bg-gray-800 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-bold rounded-xl shadow-lg transition-colors"
               >
-                設定完了
+                {isStarting ? '確認しています…' : '次へ'}
               </button>
             )}
 
@@ -1428,11 +1467,19 @@ export default function App() {
                 相手の準備を待っています...
               </div>
             )}
+            {isOnline && (myPlayerNum === 1 ? !p1Ready : !p2Ready) && (
+              <button
+                onClick={() => setGoalMode(m => (m === 'auto' ? 'manual' : 'auto'))}
+                className="w-full text-sm font-bold text-gray-500 hover:text-gray-800 underline"
+              >
+                {goalMode === 'auto' ? '自分でゴールを決める' : 'おまかせに戻す'}
+              </button>
+            )}
 
             <div className="flex justify-center">
               <BackButton
                 onClick={() => isOnline ? exitOnlineToSettings() : setPhase('settings')}
-                label={isOnline ? 'ルームを退出してトップへ' : '設定画面に戻る'}
+                label={isOnline ? '部屋を出る' : 'トップへ戻る'}
               />
             </div>
 
@@ -1450,36 +1497,40 @@ export default function App() {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-white rounded-2xl shadow-xl">
-          <div className="p-6 text-white text-center bg-purple-600 rounded-t-2xl">
+          <div className="p-6 text-white text-center bg-gray-900 rounded-t-2xl">
             <h1 className="text-3xl font-bold mb-2">オンライン対戦</h1>
-            <p className="text-white/90">ルームに参加または作成</p>
+            <p className="text-white/90">リンクを送るだけで始められます</p>
           </div>
           <div className="p-6 space-y-6">
-            <div className="space-y-3">
-              <label className="block text-sm font-bold text-gray-700">Room ID</label>
+            <button
+              onClick={() => joinRoom(newRoomId())}
+              disabled={isJoining}
+              className="w-full py-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-lg font-bold rounded-xl flex items-center justify-center gap-2"
+            >
+              {isJoining ? <Loader2 className="w-5 h-5 animate-spin" /> : <Globe className="w-5 h-5" />} 新しい部屋を作る
+            </button>
+            <div className="space-y-3 border-t border-gray-200 pt-6">
+              <label htmlFor="room-id" className="block text-sm font-bold text-gray-700">友だちの部屋に入る</label>
               <input
+                id="room-id"
                 type="text"
                 value={roomId}
                 onChange={e => setRoomId(e.target.value)}
-                placeholder="例: my-room-123"
-                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm font-medium focus:outline-none focus:ring-2 focus:ring-purple-600"
+                placeholder="部屋ID（例: k7m2xq）"
+                onKeyDown={e => { if (e.key === 'Enter') joinRoom(); }}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm font-medium focus:outline-none focus:ring-2 focus:ring-gray-900"
               />
             </div>
             <button
               onClick={() => joinRoom()}
               disabled={isJoining}
-              className="w-full py-3 px-4 bg-purple-600 hover:bg-purple-700 disabled:bg-purple-400 disabled:cursor-not-allowed text-white font-bold rounded-xl shadow-lg transition-colors"
+              className="w-full py-3 px-4 border-2 border-gray-900 hover:bg-gray-50 disabled:opacity-50 text-gray-900 font-bold rounded-xl"
             >
-              {isJoining ? '参加中...' : 'ルームに参加 / 作成'}
+              {isJoining ? '接続しています…' : 'この部屋に入る'}
             </button>
             <div className="flex justify-center pt-1">
               <BackButton onClick={() => setPhase('settings')} />
             </div>
-            {toastMessage && (
-              <div className="p-3 bg-red-100 text-red-800 rounded-lg text-sm text-center font-medium animate-in fade-in">
-                {toastMessage}
-              </div>
-            )}
           </div>
         </div>
       </div>
@@ -1487,38 +1538,45 @@ export default function App() {
   }
 
   if (phase === 'online_waiting') {
+    const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomId)}`;
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-white rounded-2xl shadow-xl p-8 text-center space-y-6">
-          <Globe className="w-16 h-16 text-purple-600 mx-auto animate-pulse" />
-          <h1 className="text-2xl font-bold text-gray-900">対戦相手を待っています...</h1>
-          <p className="text-gray-600 font-medium">Room ID: <span className="font-bold text-purple-600">{roomId}</span></p>
+          <div className="space-y-2">
+            <h1 className="text-2xl font-bold text-gray-900">{isSpectator ? '対戦の開始を待っています' : '友だちにリンクを送ろう'}</h1>
+            <p className="text-gray-600 text-balance [word-break:auto-phrase]">{isSpectator ? '始まると自動で画面が切り替わります' : '相手が開くと、自動でゲームが始まります'}</p>
+          </div>
           <button
-            onClick={() => {
-              const url = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomId)}`;
-              if (navigator.clipboard?.writeText) {
-                navigator.clipboard.writeText(url).then(
-                  () => showToast('招待リンクをコピーしました'),
-                  () => showToast(url)
-                );
-              } else {
-                showToast(url);
+            onClick={async () => {
+              if (navigator.share) {
+                try {
+                  await navigator.share({ title: 'Wikipedia Soccer', text: 'Wikipedia Soccerで対戦しよう！', url: inviteUrl });
+                  return;
+                } catch {
+                  // 共有をやめた場合はコピーに切り替える
+                }
+              }
+              try {
+                await navigator.clipboard.writeText(inviteUrl);
+                showToast('招待リンクをコピーしました');
+              } catch {
+                window.prompt('このリンクを送ってください', inviteUrl);
               }
             }}
-            className="px-4 py-2 text-sm font-bold bg-purple-100 text-purple-700 rounded-lg hover:bg-purple-200 transition-colors"
+            className="w-full py-4 bg-emerald-600 hover:bg-emerald-700 text-white text-lg font-bold rounded-xl flex items-center justify-center gap-2"
           >
-            招待リンクをコピー
+            <Share2 className="w-5 h-5" /> 招待リンクを送る
           </button>
-          <div className="flex justify-center">
-            <BackButton onClick={exitOnlineToSettings} label="ルームを退出してトップへ" />
-          </div>
+          <p className="text-sm text-gray-600">部屋ID <span className="ml-1 font-mono text-lg font-bold text-gray-900">{roomId}</span></p>
+          <p className="text-sm text-gray-500 flex items-center justify-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> 相手を待っています…</p>
+          <BackButton onClick={exitOnlineToSettings} label="部屋を出る" />
         </div>
       </div>
     );
   }
 
   if (phase === 'history') {
-    const pastRecords: PastGameRecord[] = JSON.parse(localStorage.getItem('wiki_soccer_past_records') || '[]');
+    const pastRecords = readJson<PastGameRecord[]>(RECORDS_KEY, []);
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col p-4">
         <div className="max-w-2xl w-full mx-auto space-y-4 pt-10">
@@ -1535,16 +1593,16 @@ export default function App() {
                    <div className="font-bold text-sm text-gray-500">{record.date}</div>
                    <div className="font-bold text-lg flex items-center gap-1.5">
                      <Trophy className="w-5 h-5 text-yellow-500" />
-                     Player {record.winner} Wins
+                     Player {record.winner} の勝ち
                    </div>
                  </div>
                  <div className="space-y-3 mb-5 text-sm font-medium">
                    <div className="flex items-center gap-3">
-                     <span className="font-bold text-red-600 w-16">P1 目標:</span>
+                     <span className="font-bold text-red-600 w-20">P1 ゴール:</span>
                      <span>{record.p1Target} {record.winner === 1 && '🏆'}</span>
                    </div>
                    <div className="flex items-center gap-3">
-                     <span className="font-bold text-blue-600 w-16">P2 目標:</span>
+                     <span className="font-bold text-blue-600 w-20">P2 ゴール:</span>
                      <span>{record.p2Target} {record.winner === 2 && '🏆'}</span>
                    </div>
                  </div>
@@ -1577,8 +1635,8 @@ export default function App() {
           <div className="p-6 space-y-5">
             <div className="bg-gray-50 p-4 rounded-xl border border-gray-200 text-sm space-y-3">
               <div className="flex justify-between">
-                <span className="text-gray-500 font-bold">スタートページ:</span>
-                <span className="font-bold text-gray-900">{startPageMode === 'random' ? (pairStart && pairStart.a === p1Target && pairStart.b === p2Target ? `対称スタート: ${pairStart.start}` : 'ランダム設定') : customStartPage}</span>
+                <span className="text-gray-500 font-bold">スタート:</span>
+                <span className="font-bold text-gray-900">{startPageMode === 'custom' && customStartPage ? customStartPage : pairStart && pairStart.a === p1Target && pairStart.b === p2Target ? pairStart.start : 'おまかせ'}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-gray-500 font-bold">制限時間:</span>
@@ -1592,11 +1650,11 @@ export default function App() {
             
             <div className="space-y-3">
               <div className="p-4 bg-red-50 border border-red-100 rounded-xl flex justify-between items-center">
-                <span className="font-bold text-red-700">Player 1 の目標:</span>
+                <span className="font-bold text-red-700">Player 1 のゴール:</span>
                 {myPlayerNum === 'spectator' ? <span className="font-bold text-gray-400">????????</span> : (myPlayerNum === 1 || !isOnline) ? <HiddenTargetItem target={p1Target} /> : <span className="font-bold text-gray-400">????????</span>}
               </div>
               <div className="p-4 bg-blue-50 border border-blue-100 rounded-xl flex justify-between items-center">
-                <span className="font-bold text-blue-700">Player 2 の目標:</span>
+                <span className="font-bold text-blue-700">Player 2 のゴール:</span>
                 {myPlayerNum === 'spectator' ? <span className="font-bold text-gray-400">????????</span> : (myPlayerNum === 2 || !isOnline) ? <HiddenTargetItem target={p2Target} /> : <span className="font-bold text-gray-400">????????</span>}
               </div>
             </div>
@@ -1609,9 +1667,9 @@ export default function App() {
                {isStarting ? (
                   <div className="h-5 w-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                 ) : (isOnline && myPlayerNum !== 1) ? (
-                  <> Player 1の開始を待機中...</>
+                  <> Player 1 の開始を待っています…</>
                 ) : (
-                  <> <Play className="w-5 h-5" /> Game Start</>
+                  <> <Play className="w-5 h-5" /> キックオフ！</>
                 )}
             </button>
             <div className="flex gap-2 mt-2">
@@ -1620,11 +1678,11 @@ export default function App() {
                    // オンライン中は退出処理を必ず通す（部屋に残ったままトップへ行くと
                    // 接続が生きたまま別操作できてしまう）
                    if (isOnline) exitOnlineToSettings();
-                   else setPhase('settings');
+                   else { resetMatch(); setPhase('settings'); }
                  }}
                  className="flex-1 py-3 text-gray-600 hover:text-gray-800 text-xs font-bold transition-colors bg-gray-100 hover:bg-gray-200 rounded-xl"
               >
-                 {isOnline ? '退出してトップへ' : '設定画面に戻る'}
+                 {isOnline ? '部屋を出る' : 'トップへ戻る'}
               </button>
               <button
                  onClick={() => {
@@ -1646,7 +1704,7 @@ emitStateUpdate({
                  }}
                  className="flex-1 py-3 text-indigo-600 hover:text-indigo-800 text-xs font-bold transition-colors bg-indigo-50 hover:bg-indigo-100 rounded-xl border border-indigo-100"
               >
-                 目標再設定
+                 ゴールを決め直す
               </button>
             </div>
           </div>
@@ -1657,25 +1715,8 @@ emitStateUpdate({
 
   const isP1 = currentPlayer === 1;
   const isMyTurn = !isOnline || myPlayerNum === currentPlayer;
-  const isSpectator = myPlayerNum === 'spectator';
-  
   return (
     <div className="ws-game-root w-full flex flex-col bg-slate-100 overflow-hidden relative">
-      {!isMyTurn && !isSpectator && isOnline && phase === 'playing' && (
-        <div className="absolute top-0 left-1/2 -translate-x-1/2 z-50 bg-gray-900 text-white px-6 py-1 rounded-b-xl shadow-lg font-bold text-sm animate-pulse">
-          Player {currentPlayer} のターン
-        </div>
-      )}
-      {isMyTurn && isOnline && phase === 'playing' && (
-        <div className="absolute top-0 left-1/2 -translate-x-1/2 z-50 bg-green-600 text-white px-6 py-1 rounded-b-xl shadow-lg font-bold text-sm animate-pulse">
-          あなたのターンです！
-        </div>
-      )}
-      {isSpectator && isOnline && phase === 'playing' && (
-        <div className="absolute top-0 left-1/2 -translate-x-1/2 z-50 bg-purple-600 text-white px-6 py-1 rounded-b-xl shadow-lg font-bold text-sm">
-          観戦中 - Player {currentPlayer}のターン
-        </div>
-      )}
       <div className="flex-none bg-white border-b shadow-sm z-10 w-full relative touch-none">
         <div className="absolute top-0 left-0 w-full h-1 bg-gray-200">
           <div 
@@ -1714,38 +1755,31 @@ emitStateUpdate({
                 </span>
               )}
             </div>
-            <div className="text-lg font-bold text-gray-900 flex items-center gap-2 mt-2">
-              {(isMyTurn || isSpectator || !isOnline) ? (
-                <>
-                  <button 
-                    onMouseDown={() => setShowTarget(true)}
-                    onMouseUp={() => setShowTarget(false)}
-                    onMouseLeave={() => setShowTarget(false)}
-                    onTouchStart={() => setShowTarget(true)}
-                    onTouchEnd={() => setShowTarget(false)}
-                    className="flex items-center gap-1.5 text-xs bg-gray-100 hover:bg-gray-200 px-2 py-1 rounded text-gray-600 transition-colors select-none"
-                  >
-                    {showTarget ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
-                    {showTarget ? '表示中' : '目標確認'}
-                  </button>
-                  <span className={`text-sm transition-colors ${showTarget ? 'text-blue-800' : 'text-gray-400 select-none tracking-widest'}`}>
-                    {showTarget ? currentTarget : '????????'}
-                  </span>
-                </>
+            <div className="flex items-center gap-2 mt-2 text-sm min-w-0">
+              {isSpectator ? (
+                <span className="text-gray-500">ゴールは決着までひみつです</span>
+              ) : isOnline ? (
+                // オンラインでは自分の画面を相手に見られないので、いつでも表示する
+                <span className="font-bold text-gray-900 truncate">
+                  <span className="text-gray-500">あなたのゴール:</span> {myPlayerNum === 1 ? p1Target : p2Target}
+                </span>
               ) : (
-                <>
-                  <button className="flex items-center gap-1.5 text-xs bg-gray-100 px-2 py-1 rounded text-gray-400 cursor-not-allowed select-none">
-                    <EyeOff className="w-3 h-3" />
-                    相手の目標は秘密です
-                  </button>
-                  <span className="text-sm text-gray-400 select-none tracking-widest">
-                    ????????
-                  </span>
-                </>
+                <button
+                  onClick={() => {
+                    window.clearTimeout(peekTimer.current);
+                    setShowTarget(v => !v);
+                    // 出しっぱなしで相手に見られないよう、自動で隠す
+                    peekTimer.current = window.setTimeout(() => setShowTarget(false), 4000);
+                  }}
+                  className="flex items-center gap-1.5 bg-gray-100 hover:bg-gray-200 px-3 py-1.5 rounded-lg text-gray-700 font-bold max-w-full"
+                >
+                  {showTarget ? <Eye className="w-4 h-4 flex-none" /> : <EyeOff className="w-4 h-4 flex-none" />}
+                  <span className="truncate">{showTarget ? currentTarget : '自分のゴールを見る'}</span>
+                </button>
               )}
             </div>
           </div>
-          
+
           <div className="flex items-center gap-2 w-full sm:w-auto justify-center">
             <button
               onClick={() => setShowRules(true)}
@@ -1797,6 +1831,14 @@ emitStateUpdate({
                 <LogOut className="w-4 h-4" /> <span className="hidden sm:inline">退出</span>
               </button>
             )}
+            {hintsOn && isMyTurn && !isSpectator && !isSuspended && phase === 'playing' && (
+              <button
+                onClick={() => setShowHint(v => !v)}
+                className="px-3 py-2 flex items-center gap-1.5 text-sm font-bold rounded-lg bg-amber-500 hover:bg-amber-600 text-white"
+              >
+                <Lightbulb className="w-4 h-4" /> ヒント
+              </button>
+            )}
             {isMyTurn && !isSuspended && (
               <>
                 <button
@@ -1821,17 +1863,19 @@ emitStateUpdate({
           </div>
 
         </div>
+        {phase === 'playing' && (
+          <p className={`px-4 py-1.5 text-sm font-bold ${!isMyTurn || isSpectator ? 'bg-gray-100 text-gray-700' : isP1 ? 'bg-red-50 text-red-800' : 'bg-blue-50 text-blue-800'}`}>
+            {isSpectator
+              ? `観戦中: Player ${currentPlayer} の番です`
+              : !isMyTurn
+                ? '相手の番です。どこへ進むか見ておこう'
+                : movesMade < maxMoves
+                  ? `${isOnline ? 'あなたの番！ ' : ''}青いリンクを押して、ゴールに近づこう（あと${maxMoves - movesMade}回）`
+                  : 'このページにゴールへのリンクがあれば押して勝ち！ なければ「ターン終了」'}
+          </p>
+        )}
       </div>
       
-      {toastMessage && (
-        <div className="absolute top-24 left-1/2 -translate-x-1/2 z-50 animate-in fade-in slide-in-from-top-4">
-          <div className="bg-gray-900 text-white px-6 py-3 rounded-full shadow-xl flex items-center gap-2 font-medium">
-            <AlertCircle className="w-5 h-5 text-red-400" />
-            {toastMessage}
-          </div>
-        </div>
-      )}
-
       {isSuspended && (
         <div className="absolute inset-0 z-40 bg-black/40 backdrop-blur-[2px] flex items-center justify-center">
           <div className="bg-white rounded-2xl shadow-2xl p-8 text-center space-y-4 max-w-sm mx-4">
@@ -1859,7 +1903,7 @@ emitStateUpdate({
               <Globe className="w-8 h-8 text-red-600 animate-pulse" />
             </div>
             <h2 className="text-xl font-bold text-gray-900">相手との通信が切れました</h2>
-            <p className="text-gray-600">同じ Room ID で復帰すると対戦を再開できます</p>
+            <p className="text-gray-600">相手が同じ部屋に戻ると、続きから再開します</p>
             <button
               onClick={exitOnlineToSettings}
               className="w-full py-2 px-4 bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold rounded-lg"
@@ -1906,18 +1950,17 @@ emitStateUpdate({
       {/* Won View Overlay */}
       {phase === 'won' && (
         <div className="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="max-w-md w-full bg-white rounded-2xl shadow-2xl p-8 text-center space-y-6 animate-in slide-in-from-bottom-8">
-            <div className="mx-auto w-20 h-20 bg-yellow-100 rounded-full flex items-center justify-center">
-              <Trophy className="w-10 h-10 text-yellow-600" />
+          <div className="max-w-md w-full max-h-full overflow-y-auto bg-white rounded-2xl shadow-2xl p-6 text-center space-y-4">
+            <div className="mx-auto w-14 h-14 bg-yellow-100 rounded-full flex items-center justify-center">
+              <Trophy className="w-7 h-7 text-yellow-600" />
             </div>
-            <h1 className="text-4xl font-bold text-gray-900">
-              {isSpectator ? `Player ${winner} の勝利！` : (myPlayerNum === winner || !isOnline ? (winner === 1 ? 'Player 1 Wins!' : 'Player 2 Wins!') : 'You Lose...')}
+            <h1 className="text-3xl font-bold text-gray-900">
+              {isSpectator || !isOnline ? `Player ${winner} の勝ち！` : myPlayerNum === winner ? 'あなたの勝ち！' : '負けてしまった…'}
             </h1>
-            {isOnline && !isSpectator && myPlayerNum === winner && (
-              <p className="text-xl font-bold text-green-600">You Win!</p>
-            )}
             <p className="text-gray-600 font-medium">
-              目標「{winner === 1 ? p1Target : p2Target}」に到達しました！
+              {globalHistory[globalHistory.length - 1]?.player === winner
+                ? `ゴール「${winner === 1 ? p1Target : p2Target}」に到達しました！`
+                : `Player ${winner === 1 ? 2 : 1} が「${winner === 1 ? p1Target : p2Target}」でターンを終えて、オウンゴール！`}
             </p>
             <div className="space-y-4">
               <a 
@@ -1926,15 +1969,17 @@ emitStateUpdate({
                 rel="noopener noreferrer"
                 className="w-full block py-2 px-4 border-2 border-yellow-500 text-yellow-600 font-bold rounded-xl hover:bg-yellow-50 transition-colors"
               >
-                到達した目標ページを見る
+                ゴールの記事を読む
               </a>
               
               <div className="text-sm p-3 bg-slate-50 border border-slate-200 rounded-lg text-slate-600 text-left">
-                <span className="font-bold flex items-center gap-1"><AlertCircle className="w-4 h-4"/> 惜敗側の情報</span>
-                <p className="mt-1">Player {winner === 1 ? 2 : 1} の目標: <a href={`https://ja.wikipedia.org/wiki/${encodeURIComponent(winner === 1 ? p2Target : p1Target)}`} target="_blank" rel="noopener noreferrer" className="font-bold text-blue-600 hover:underline">{winner === 1 ? p2Target : p1Target}</a></p>
+                <span className="font-bold flex items-center gap-1"><AlertCircle className="w-4 h-4"/> もう一人のゴール</span>
+                <p className="mt-1">Player {winner === 1 ? 2 : 1}: <a href={`https://ja.wikipedia.org/wiki/${encodeURIComponent(winner === 1 ? p2Target : p1Target)}`} target="_blank" rel="noopener noreferrer" className="font-bold text-blue-600 hover:underline">{winner === 1 ? p2Target : p1Target}</a></p>
               </div>
             </div>
             
+            {globalHistory[0] && <ShortRoutes start={globalHistory[0].title} goals={[p1Target, p2Target]} />}
+
             <div className="text-left text-sm text-gray-500 bg-gray-50 p-4 rounded-lg break-words max-h-40 overflow-y-auto">
               <p className="font-bold mb-2 text-gray-700">移動履歴:</p>
               <div className="flex flex-wrap gap-1 leading-relaxed items-center">
@@ -2008,17 +2053,7 @@ emitStateUpdate({
                     exitOnlineToSettings();
                     return;
                   }
-                   setP1Target('');
-                   setP2Target('');
-                   setP1Ready(false);
-                   setP2Ready(false);
-                   setWinner(null);
-                   setCurrentPage('');
-                   setGlobalHistory([]);
-                   setTurnHistory([]);
-                   setMovesMade(0);
-                   setTurnCount(1);
-                   setTimeLeft(0);
+                   resetMatch();
                    setPhase('setup');
                    // 前ゲームの残骸キー（winner/currentPage等）を残さないよう全面リセットして送る
                    emitStateUpdate({
@@ -2028,33 +2063,20 @@ emitStateUpdate({
                      movesMade: 0, turnCount: 1, timeLeft: 0, pageLoaded: false,
                    });
                 } else {
-                   // 終局後は対戦状態を全て初期化してトップへ（readyフラグが残ると
-                   // 設定画面のボタンが「保存して戻る」のままになる）
-                   setP1Target('');
-                   setP2Target('');
-                   setPairStart(null);
-                   setP1Ready(false);
-                   setP2Ready(false);
-                   setWinner(null);
-                   setCurrentPage('');
-                   setGlobalHistory([]);
-                   setTurnHistory([]);
-                   setMovesMade(0);
-                   setTurnCount(1);
-                   setTimeLeft(0);
-                   setPhase('settings');
+                   resetMatch();
+                   void startLocal();
                 }
               }}
               className="w-full py-3 px-4 bg-gray-900 hover:bg-gray-800 text-white font-bold rounded-xl transition-colors"
             >
-              {isOnline ? (isSpectator ? '観戦を終了する' : 'もう一度遊ぶ（再戦）') : '最初から遊ぶ'}
+              {isOnline && isSpectator ? '観戦を終了する' : '次のお題で遊ぶ'}
             </button>
-            {isOnline && !isSpectator && (
+            {!isSpectator && (
               <button
-                onClick={exitOnlineToSettings}
+                onClick={() => { if (isOnline) exitOnlineToSettings(); else { resetMatch(); setPhase('settings'); } }}
                 className="w-full py-2 text-sm text-gray-500 hover:text-gray-700 underline"
               >
-                ルームを退出してトップへ戻る
+                トップへ戻る
               </button>
             )}
           </div>
@@ -2062,6 +2084,15 @@ emitStateUpdate({
       )}
 
       <div className="flex-1 w-full bg-white relative">
+        {showHint && (
+          <HintPanel
+            page={currentPage}
+            goal={currentTarget}
+            secret={!isOnline}
+            onShowLink={(links) => iframeRef.current?.contentWindow?.postMessage({ type: 'HIGHLIGHT_LINKS', candidates: links }, '*')}
+            onClose={() => setShowHint(false)}
+          />
+        )}
         {!isMyTurn && isOnline && cursorPos && (
           <div
             className="absolute w-4 h-4 bg-red-500 rounded-full z-50 pointer-events-none opacity-60 transform -translate-x-1/2 -translate-y-1/2 transition-all duration-75 shadow-md border-2 border-white"
@@ -2085,7 +2116,44 @@ emitStateUpdate({
         />
       </div>
 
+    </div>
+  );
+  };
+
+  // お知らせとルールは、どの画面にいても必ず見えるよう一番外側に置く
+  return (
+    <>
+      {renderView()}
+      {toastMessage && (
+        <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[70] w-max max-w-[calc(100%-2rem)] bg-gray-900 text-white px-5 py-3 rounded-2xl shadow-xl flex items-center gap-2 text-sm font-medium">
+          <AlertCircle className="w-5 h-5 flex-none text-amber-400" />
+          {toastMessage}
+        </div>
+      )}
       <RulesModal open={showRules} onClose={() => setShowRules(false)} />
+    </>
+  );
+}
+
+/** 結果画面: スタートから二人のゴールまでの近道の例 */
+function ShortRoutes({ start, goals }: { start: string; goals: [string, string] }) {
+  const [routes, setRoutes] = useState<Array<string[] | null>>([]);
+  const [a, b] = goals;
+  useEffect(() => {
+    let alive = true;
+    Promise.all([a, b].map((g) =>
+      fetch(`/api/route?from=${encodeURIComponent(start)}&goal=${encodeURIComponent(g)}`)
+        .then((r) => r.json()).then((d) => (d.route ?? null) as string[] | null, () => null)
+    )).then((rs) => { if (alive) setRoutes(rs); });
+    return () => { alive = false; };
+  }, [start, a, b]);
+  if (!routes.some(Boolean)) return null;
+  return (
+    <div className="text-left text-sm bg-emerald-50 border border-emerald-200 p-4 rounded-lg space-y-1.5">
+      <p className="font-bold text-emerald-900">こんな近道もありました</p>
+      {routes.map((r, i) => r && (
+        <p key={i} className={i === 0 ? 'text-red-700' : 'text-blue-700'}>{r.join(' → ')}</p>
+      ))}
     </div>
   );
 }
@@ -2096,6 +2164,7 @@ function WikiAutocomplete({ value, onChange, placeholder }: { value: string, onC
   const [isOpen, setIsOpen] = useState(false);
   const debounceRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     let val = e.target.value;
@@ -2131,7 +2200,8 @@ function WikiAutocomplete({ value, onChange, placeholder }: { value: string, onC
         const data = await res.json();
         if (ac.signal.aborted) return;
         setResults(data[1] || []);
-        if (data[1]?.length > 0) setIsOpen(true);
+        // 抽選などで値が入っただけのときは候補を開かない
+        if (data[1]?.length > 0 && document.activeElement === inputRef.current) setIsOpen(true);
       } catch (e) {
         if (!ac.signal.aborted) console.error('Search failed', e);
       }
@@ -2147,6 +2217,7 @@ function WikiAutocomplete({ value, onChange, placeholder }: { value: string, onC
       <div className="relative flex items-center">
         <Search className="w-4 h-4 absolute left-3 text-gray-400" />
         <input
+          ref={inputRef}
           type="text"
           value={value}
           onChange={handleInputChange}
