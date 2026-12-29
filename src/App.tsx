@@ -46,9 +46,12 @@ interface SavedGame {
   turnHistory: string[];
   globalHistory: HistoryEntry[];
   timeLeft: number;
-  hintsOn?: boolean;
+  hintLimit?: number;
+  hintsUsed?: [number, number];
+  hintTurn?: number;
 }
 const SAVE_KEY = 'wiki_soccer_save';
+const HINT_LIMIT = 2; // 1試合で1人が使えるヒントの初期値
 const LEVEL_KEY = 'wiki_soccer_level';
 const RECENT_KEY = 'wiki_soccer_recent_goals';
 const RECORDS_KEY = 'wiki_soccer_past_records';
@@ -94,7 +97,10 @@ export default function App() {
   };
   // 自動出題か、自分たちでゴールを入力するか
   const [goalMode, setGoalMode] = useState<'auto' | 'manual'>('auto');
-  const [hintsOn, setHintsOn] = useState(true);
+  const [hintLimit, setHintLimit] = useState(HINT_LIMIT);
+  const [hintsUsed, setHintsUsed] = useState<[number, number]>([0, 0]);
+  const [hintTurn, setHintTurn] = useState(0); // 最後にヒントを使ったターン
+  const [hintNote, setHintNote] = useState<string[] | null>(null);
   const [showHint, setShowHint] = useState(false);
   const [fetchingPair, setFetchingPair] = useState(false);
   const [pairStart, setPairStart] = useState<{ a: string; b: string; start: string } | null>(null);
@@ -144,8 +150,8 @@ export default function App() {
     player === 1 ? isSameArticle(title, p1Target, p1Info) : isSameArticle(title, p2Target, p2Info);
 
   // オンラインの部屋主は、対戦相手がそろった時点でお題を自動で引く
-  const hintsOnRef = useRef(hintsOn);
-  hintsOnRef.current = hintsOn;
+  const hintRef = useRef({ limit: hintLimit, used: hintsUsed });
+  hintRef.current = { limit: hintLimit, used: hintsUsed };
 
   // socketハンドラ等の長寿命クロージャから最新状態を読むためのミラー
   const latest = useRef({
@@ -180,6 +186,7 @@ export default function App() {
   useEffect(() => {
     setShowTarget(false);
     setShowHint(false);
+    setHintNote(null);
   }, [currentPlayer, phase]);
 
   // Online Multiplayer Socket Logic
@@ -194,7 +201,15 @@ export default function App() {
       if (state.movesPhaseN !== undefined) setMovesPhaseN(state.movesPhaseN);
       if (state.turnTimeLimit !== undefined) setTurnTimeLimit(state.turnTimeLimit);
       if (state.moveTimeLimit !== undefined) setMoveTimeLimit(state.moveTimeLimit);
-      if (state.hintsOn !== undefined) setHintsOn(state.hintsOn);
+      if (state.hintLimit !== undefined) setHintLimit(state.hintLimit);
+      if (state.hintTurn !== undefined) setHintTurn(state.hintTurn);
+      if (state.hintsUsed !== undefined) {
+        const [a, b] = hintRef.current.used;
+        const [na, nb] = state.hintsUsed as [number, number];
+        // 途中参加の一括同期では出さず、相手がいま使ったときだけ知らせる
+        if (state.phase === undefined && (na > a || nb > b)) showToast(`Player ${na > a ? 1 : 2} がヒントを使いました`);
+        setHintsUsed([na, nb]);
+      }
       // ペア抽選値は先に適用し、個別編集(p1Target等)は後に適用＝新しい方が勝つ。
       // サーバー側で無効化された席のエントリは undefined になるため各フィールドを確認
       if (state.pairTargets !== undefined) {
@@ -350,6 +365,9 @@ export default function App() {
     setTurnCount(1);
     setCurrentPlayer(1);
     setTimeLeft(0);
+    setHintsUsed([0, 0]);
+    setHintTurn(0);
+    setHintNote(null);
   };
 
   // オンライン対戦から明示退出してトップへ戻る（相手には player_disconnected が届く）
@@ -371,7 +389,7 @@ export default function App() {
     setMovesPhaseN(2);
     setTurnTimeLimit(0);
     setMoveTimeLimit(0);
-    setHintsOn(true);
+    setHintLimit(HINT_LIMIT);
     setGoalMode('auto');
     setPhase('settings');
   };
@@ -491,7 +509,7 @@ export default function App() {
             movesPhaseN: cur.movesPhaseN,
             turnTimeLimit: cur.turnTimeLimit,
             moveTimeLimit: cur.moveTimeLimit,
-            hintsOn: hintsOnRef.current,
+            hintLimit: hintRef.current.limit,
             phase: 'setup',
             p1Ready: false,
             p2Ready: false
@@ -776,6 +794,9 @@ export default function App() {
       setTurnHistory([startPage]);
       setCurrentPlayer(1);
       setTurnCount(1);
+      setHintsUsed([0, 0]);
+      setHintTurn(0);
+      setHintNote(null);
       setMovesMade(0);
       setWinner(null);
       setTimeLeft(initialTimeLeft);
@@ -791,7 +812,9 @@ export default function App() {
         winner: null,
         timeLeft: initialTimeLeft,
         phase: 'playing',
-        hintsOn,
+        hintLimit,
+        hintsUsed: [0, 0],
+        hintTurn: 0,
         // pairTargets経由で共有しておくと、途中復帰したプレイヤーが
         // 自分のゴールも正しく復元できる（単独キーは自分の入力欄を守るためフィルタされる）
         pairTargets: { a: p1Target, b: p2Target },
@@ -803,6 +826,16 @@ export default function App() {
     } finally {
       setIsStarting(false);
     }
+  };
+
+  /** ヒントを1回ぶん使ったことにする。内容は相手に送らず、使った事実だけを共有する */
+  const spendHint = (note: string[] | null) => {
+    if (hintTurn === turnCount) return;
+    const used: [number, number] = currentPlayer === 1 ? [hintsUsed[0] + 1, hintsUsed[1]] : [hintsUsed[0], hintsUsed[1] + 1];
+    setHintsUsed(used);
+    setHintTurn(turnCount);
+    setHintNote(note);
+    emitStateUpdate({ hintsUsed: used, hintTurn: turnCount });
   };
 
   const finishGame = (won: 1 | 2, history: HistoryEntry[], page: string) => {
@@ -912,8 +945,10 @@ export default function App() {
         }
       } else if (e.data.type === 'HINT_RESULT') {
         setShowHint(false);
-        if (!e.data.title) showToast('ページの中にリンクが見つかりませんでした');
-        else showToast(e.data.left === 0 ? 'このリンクがゴールです！' : `光っている「${e.data.label || e.data.title}」が近道です`);
+        if (!e.data.title) showToast('ページの中にリンクが見つかりませんでした（回数は減りません）');
+        else spendHint(null);
+        if (!e.data.title) return;
+        showToast(`光っている「${e.data.label || e.data.title}」が近道です`);
       } else if (e.data.type === 'WIKI_SCROLL' && isOnline && myPlayerNum === currentPlayer) {
         socket?.emit('sync_scroll', { roomId, scrollY: e.data.scrollY });
       } else if (e.data.type === 'WIKI_CURSOR' && isOnline && myPlayerNum === currentPlayer) {
@@ -943,7 +978,7 @@ export default function App() {
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [movesMade, maxMoves, currentTarget, currentPlayer, phase, isOnline, myPlayerNum, socket, roomId, currentPage, isSuspended, peerLeft, globalHistory, turnHistory, p1Info, p2Info]);
+  }, [movesMade, maxMoves, currentTarget, currentPlayer, phase, isOnline, myPlayerNum, socket, roomId, currentPage, isSuspended, peerLeft, globalHistory, turnHistory, p1Info, p2Info, hintsUsed, hintTurn, turnCount]);
 
   const handleEndTurn = () => {
     isFiringRandomMove.current = false;
@@ -1087,7 +1122,9 @@ export default function App() {
       turnHistory,
       globalHistory,
       timeLeft,
-      hintsOn
+      hintLimit,
+      hintsUsed,
+      hintTurn
     };
     localStorage.setItem(SAVE_KEY, JSON.stringify(stateToSave));
     setHasSaveData(true);
@@ -1125,7 +1162,9 @@ export default function App() {
         setTurnHistory(state.turnHistory);
         setGlobalHistory((state.globalHistory || []).map(entry => typeof entry === 'string' ? { title: entry, player: 1 } : entry));
         setTimeLeft(state.timeLeft);
-        setHintsOn(state.hintsOn ?? true);
+        setHintLimit(state.hintLimit ?? HINT_LIMIT);
+        setHintsUsed(state.hintsUsed ?? [0, 0]);
+        setHintTurn(state.hintTurn ?? 0);
         setNavCounter(c => c + 1);
         setPhase(state.phase);
       } catch(e) {
@@ -1285,9 +1324,15 @@ export default function App() {
               </p>
             </div>
 
-            <label className="flex items-center justify-between text-sm font-bold text-gray-700 cursor-pointer">
-              ヒントを使えるようにする
-              <input type="checkbox" checked={hintsOn} onChange={e => setHintsOn(e.target.checked)} className="w-5 h-5 accent-emerald-600" />
+            <label className="flex items-center justify-between text-sm font-bold text-gray-700">
+              ヒント（1人あたり）
+              <select
+                value={hintLimit}
+                onChange={e => setHintLimit(Number(e.target.value))}
+                className="px-3 py-2 border border-gray-300 rounded-lg bg-white font-medium"
+              >
+                {[0, 1, 2, 3].map(n => <option key={n} value={n}>{n === 0 ? 'なし' : `${n}回`}</option>)}
+              </select>
             </label>
       </HomeScreen>
     );
@@ -1823,12 +1868,12 @@ emitStateUpdate({
                 <LogOut className="w-4 h-4" /> <span className="hidden sm:inline">退出</span>
               </button>
             )}
-            {hintsOn && isMyTurn && !isSpectator && !isSuspended && phase === 'playing' && (
+            {hintLimit > 0 && isMyTurn && !isSpectator && !isSuspended && phase === 'playing' && (
               <button
                 onClick={() => setShowHint(v => !v)}
                 className="px-3 py-2 flex items-center gap-1.5 text-sm font-bold rounded-lg bg-amber-500 hover:bg-amber-600 text-white"
               >
-                <Lightbulb className="w-4 h-4" /> ヒント
+                <Lightbulb className="w-4 h-4" /> ヒント{Math.max(0, hintLimit - hintsUsed[currentPlayer - 1])}
               </button>
             )}
             {isMyTurn && !isSuspended && (
@@ -2064,6 +2109,11 @@ emitStateUpdate({
             page={currentPage}
             goal={currentTarget}
             secret={!isOnline}
+            remaining={Math.max(0, hintLimit - hintsUsed[currentPlayer - 1])}
+            usedThisTurn={hintTurn === turnCount}
+            note={hintNote}
+            onSpend={spendHint}
+            onMessage={showToast}
             onShowLink={(links) => iframeRef.current?.contentWindow?.postMessage({ type: 'HIGHLIGHT_LINKS', candidates: links }, '*')}
             onClose={() => setShowHint(false)}
           />
