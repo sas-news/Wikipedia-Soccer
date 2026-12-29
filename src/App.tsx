@@ -47,6 +47,7 @@ interface SavedGame {
   globalHistory: HistoryEntry[];
   timeLeft: number;
   hintLimit?: number;
+  openGoals?: boolean;
   hintsUsed?: [number, number];
   hintTurn?: number;
 }
@@ -98,6 +99,7 @@ export default function App() {
   // 自動出題か、自分たちでゴールを入力するか
   const [goalMode, setGoalMode] = useState<'auto' | 'manual'>('auto');
   const [hintLimit, setHintLimit] = useState(HINT_LIMIT);
+  const [openGoals, setOpenGoals] = useState(false); // お互いのゴールが見えるモード
   const [hintsUsed, setHintsUsed] = useState<[number, number]>([0, 0]);
   const [hintTurn, setHintTurn] = useState(0); // 最後にヒントを使ったターン
   const [hintNote, setHintNote] = useState<string[] | null>(null);
@@ -150,8 +152,8 @@ export default function App() {
     player === 1 ? isSameArticle(title, p1Target, p1Info) : isSameArticle(title, p2Target, p2Info);
 
   // オンラインの部屋主は、対戦相手がそろった時点でお題を自動で引く
-  const hintRef = useRef({ limit: hintLimit, used: hintsUsed });
-  hintRef.current = { limit: hintLimit, used: hintsUsed };
+  const hintRef = useRef({ limit: hintLimit, used: hintsUsed, openGoals });
+  hintRef.current = { limit: hintLimit, used: hintsUsed, openGoals };
 
   // socketハンドラ等の長寿命クロージャから最新状態を読むためのミラー
   const latest = useRef({
@@ -202,6 +204,7 @@ export default function App() {
       if (state.turnTimeLimit !== undefined) setTurnTimeLimit(state.turnTimeLimit);
       if (state.moveTimeLimit !== undefined) setMoveTimeLimit(state.moveTimeLimit);
       if (state.hintLimit !== undefined) setHintLimit(state.hintLimit);
+      if (state.openGoals !== undefined) setOpenGoals(!!state.openGoals);
       if (state.hintTurn !== undefined) setHintTurn(state.hintTurn);
       if (state.hintsUsed !== undefined) {
         const [a, b] = hintRef.current.used;
@@ -390,6 +393,7 @@ export default function App() {
     setTurnTimeLimit(0);
     setMoveTimeLimit(0);
     setHintLimit(HINT_LIMIT);
+    setOpenGoals(false);
     setGoalMode('auto');
     setPhase('settings');
   };
@@ -510,6 +514,7 @@ export default function App() {
             turnTimeLimit: cur.turnTimeLimit,
             moveTimeLimit: cur.moveTimeLimit,
             hintLimit: hintRef.current.limit,
+            openGoals: hintRef.current.openGoals,
             phase: 'setup',
             p1Ready: false,
             p2Ready: false
@@ -593,9 +598,6 @@ export default function App() {
     // encodeResult がサーバー受理上限に収まるまで履歴を自動間引きする（上限超過なら null）
     encodeResult(result).then(async code => {
       if (!code) return;
-      // まず自己完結の ?r= URLを即座に共有可能にし、アップロード成功後に短い /r/<id> へ格上げ
-      const longUrl = `${window.location.origin}/?r=${code}`;
-      if (alive) setShareUrl(longUrl);
       const shortUrl = await shareCodeToUrl(code);
       if (alive) setShareUrl(shortUrl);
     });
@@ -813,6 +815,7 @@ export default function App() {
         timeLeft: initialTimeLeft,
         phase: 'playing',
         hintLimit,
+        openGoals,
         hintsUsed: [0, 0],
         hintTurn: 0,
         // pairTargets経由で共有しておくと、途中復帰したプレイヤーが
@@ -1123,6 +1126,7 @@ export default function App() {
       globalHistory,
       timeLeft,
       hintLimit,
+      openGoals,
       hintsUsed,
       hintTurn
     };
@@ -1163,6 +1167,7 @@ export default function App() {
         setGlobalHistory((state.globalHistory || []).map(entry => typeof entry === 'string' ? { title: entry, player: 1 } : entry));
         setTimeLeft(state.timeLeft);
         setHintLimit(state.hintLimit ?? HINT_LIMIT);
+        setOpenGoals(state.openGoals ?? false);
         setHintsUsed(state.hintsUsed ?? [0, 0]);
         setHintTurn(state.hintTurn ?? 0);
         setNavCounter(c => c + 1);
@@ -1324,6 +1329,22 @@ export default function App() {
               </p>
             </div>
 
+            <div className="space-y-2">
+              <span className="block text-sm font-bold text-gray-700">相手のゴール</span>
+              <div className="flex gap-2">
+                {([[false, 'ひみつ'], [true, 'お互いに見える']] as const).map(([v, label]) => (
+                  <button
+                    key={label}
+                    onClick={() => setOpenGoals(v)}
+                    aria-pressed={openGoals === v}
+                    className={`flex-1 py-2 px-3 text-sm font-bold rounded-lg border ${openGoals === v ? 'bg-gray-900 border-gray-900 text-white' : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs text-gray-500">{openGoals ? '相手を遠ざける妨害が、狙ってできます' : '相手の動きからゴールを読み合います'}</p>
+            </div>
             <label className="flex items-center justify-between text-sm font-bold text-gray-700">
               ヒント（1人あたり）
               <select
@@ -1342,6 +1363,7 @@ export default function App() {
     return (
       <Handoff
         goals={[p1Target, p2Target]}
+        open={openGoals}
         starting={isStarting}
         onStart={startGame}
         onRedraw={() => void drawPair()}
@@ -1645,11 +1667,11 @@ export default function App() {
                  <div className="space-y-3 mb-5 text-sm font-medium">
                    <div className="flex items-center gap-3">
                      <span className="font-bold text-red-600 w-20">P1 ゴール:</span>
-                     <span>{record.p1Target} {record.winner === 1 && '🏆'}</span>
+                     <span>{record.p1Target}</span>
                    </div>
                    <div className="flex items-center gap-3">
                      <span className="font-bold text-blue-600 w-20">P2 ゴール:</span>
-                     <span>{record.p2Target} {record.winner === 2 && '🏆'}</span>
+                     <span>{record.p2Target}</span>
                    </div>
                  </div>
                  <PastTrace record={record} />
@@ -1688,11 +1710,11 @@ export default function App() {
             <div className="space-y-3">
               <div className="p-4 bg-red-50 border border-red-100 rounded-xl flex justify-between items-center">
                 <span className="font-bold text-red-700">Player 1 のゴール:</span>
-                {myPlayerNum === 'spectator' ? <span className="font-bold text-gray-400">????????</span> : (myPlayerNum === 1 || !isOnline) ? <HiddenTargetItem target={p1Target} /> : <span className="font-bold text-gray-400">????????</span>}
+                {openGoals && p1Target ? <span className="font-bold text-gray-900">{p1Target}</span> : myPlayerNum === 'spectator' ? <span className="font-bold text-gray-400">????????</span> : (myPlayerNum === 1 || !isOnline) ? <HiddenTargetItem target={p1Target} /> : <span className="font-bold text-gray-400">????????</span>}
               </div>
               <div className="p-4 bg-blue-50 border border-blue-100 rounded-xl flex justify-between items-center">
                 <span className="font-bold text-blue-700">Player 2 のゴール:</span>
-                {myPlayerNum === 'spectator' ? <span className="font-bold text-gray-400">????????</span> : (myPlayerNum === 2 || !isOnline) ? <HiddenTargetItem target={p2Target} /> : <span className="font-bold text-gray-400">????????</span>}
+                {openGoals && p2Target ? <span className="font-bold text-gray-900">{p2Target}</span> : myPlayerNum === 'spectator' ? <span className="font-bold text-gray-400">????????</span> : (myPlayerNum === 2 || !isOnline) ? <HiddenTargetItem target={p2Target} /> : <span className="font-bold text-gray-400">????????</span>}
               </div>
             </div>
 
@@ -1793,7 +1815,12 @@ emitStateUpdate({
               )}
             </div>
             <div className="flex items-center gap-2 mt-2 text-sm min-w-0">
-              {isSpectator ? (
+              {openGoals && p1Target && p2Target ? (
+                <span className="font-bold min-w-0 flex flex-wrap gap-x-3">
+                  <span className="text-red-700">{isOnline && myPlayerNum === 1 ? 'あなた' : isOnline && myPlayerNum === 2 ? '相手' : 'P1'}: {p1Target}</span>
+                  <span className="text-blue-700">{isOnline && myPlayerNum === 2 ? 'あなた' : isOnline && myPlayerNum === 1 ? '相手' : 'P2'}: {p2Target}</span>
+                </span>
+              ) : isSpectator ? (
                 <span className="text-gray-500">ゴールは決着までひみつです</span>
               ) : isOnline ? (
                 // オンラインでは自分の画面を相手に見られないので、いつでも表示する
@@ -2049,7 +2076,7 @@ emitStateUpdate({
                     }}
                     className="flex-1 py-2 px-4 border-2 border-sky-500 text-sky-600 font-bold rounded-xl hover:bg-sky-50 transition-colors flex items-center justify-center gap-1.5 text-sm disabled:opacity-50 disabled:hover:bg-transparent"
                   >
-                    <Share2 className="w-4 h-4" /> 結果をシェア
+                    <Share2 className="w-4 h-4" /> {shareUrl ? '結果をシェア' : 'リンクを準備中'}
                   </button>
                   <a
                     href={shareUrl ? `https://twitter.com/intent/tweet?text=${encodeURIComponent(shareText)}&url=${encodeURIComponent(url)}` : undefined}
@@ -2108,7 +2135,7 @@ emitStateUpdate({
           <HintPanel
             page={currentPage}
             goal={currentTarget}
-            secret={!isOnline}
+            secret={!isOnline && !openGoals}
             remaining={Math.max(0, hintLimit - hintsUsed[currentPlayer - 1])}
             usedThisTurn={hintTurn === turnCount}
             note={hintNote}
