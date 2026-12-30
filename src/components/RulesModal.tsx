@@ -168,7 +168,7 @@ export default function RulesModal({ open, onClose }: { open: boolean; onClose: 
             <SectionTitle icon={Lightbulb}>コツ</SectionTitle>
             <ul className="list-disc pl-5 space-y-1">
               <li><b>大きなテーマ（「スポーツ」「日本」など）を経由</b>すると道が開けやすい</li>
-              <li><b>ヒントは1人2回、1ターンに1回まで</b>。「つながる記事を3つ見る」か「近づくリンクを1つ光らせる」のどちらかを選べます。ゴールのリンクそのものは光りません</li>
+              <li><b>ヒントは5ターンに1回</b>（二人の番を通しで数えます）。「つながる記事を3つ見る」か「近づくリンクを1つ光らせる」のどちらかを選べます。ゴールのリンクそのものは光りません</li>
               <li>相手が嫌がりそうな、遠い記事へ飛ばして妨害するのもアリ</li>
               <li>「自分のゴールを見る」でいつでも確認できます。1台で遊ぶときは相手に見られないように！</li>
             </ul>

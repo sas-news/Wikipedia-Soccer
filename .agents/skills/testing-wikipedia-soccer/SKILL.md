@@ -11,7 +11,7 @@ description: How to run and end-to-end test the Wikipedia Soccer app (Express + 
 
 ## Local match
 - Top → pick a difficulty → 「この端末で2人で遊ぶ」 → 「ゴールを見る」 → 「Player 2 に渡す」 → 「ゴールを見る」 → 「キックオフ！」.
-- Hints are limited (2 per player, 1 per turn) and never reveal the goal link. To drive a full match, query `/api/hint` and click the link in the iframe instead.
+- Hints are limited (once every 5 turns by default) and never reveal the goal link. To drive a full match, query `/api/hint` and click the link in the iframe instead.
 - Manual goals: くわしい設定 → 自分たちで決める. Redirect names (アメリカ) resolve to the canonical title; missing pages and identical goals show a toast.
 - To jump into any position, write `wiki_soccer_save` in localStorage and press 「続きから遊ぶ」.
 

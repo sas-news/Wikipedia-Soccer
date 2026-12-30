@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { drawMatch, getOverview, getRoute, LEVELS, listMatches } from './index';
+import { hintReady, ownTurnsUntilHint } from '../../shared/hints';
 import { isPlayableTitle, normalizeTitle } from '../../shared/title';
 
 test('どのお題も、両者のゴールへ同じ手数で辿り着ける', () => {
@@ -54,4 +55,13 @@ test('画面に絵文字を使っていない（端末ごとに形が変わり�
     const hit = fs.readFileSync(f, 'utf8').match(/\p{Emoji_Presentation}|\p{Extended_Pictographic}|\uFE0F|[\u{1D400}-\u{1D7FF}]/u);
     assert.equal(hit, null, `${f} に ${hit?.[0]}`);
   }
+});
+
+test('ヒントは5ターンに1回、または1試合に1回', () => {
+  assert.ok(hintReady('recharge', 0, 1));
+  assert.deepEqual([3, 5, 7].map((t) => hintReady('recharge', 1, t)), [false, false, true]);
+  assert.deepEqual([1, 3, 5, 7].map((t) => ownTurnsUntilHint('recharge', 1, t)), [3, 2, 1, 0]);
+  assert.ok(!hintReady('once', 1, 99));
+  assert.equal(ownTurnsUntilHint('once', 1, 99), null);
+  assert.ok(!hintReady('off', 0, 1));
 });
