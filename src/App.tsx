@@ -13,6 +13,7 @@ import SharedResultView from './components/SharedResult';
 import { encodeResult, decodeResult, shareCodeToUrl, isSharedResult, type SharedResult } from './shared/result';
 import { LEVEL_INFO, LEVEL_ORDER, type Level } from './shared/levels';
 import { isPlayableTitle, normalizeTitle } from './shared/title';
+import { HINT_MODES, hintReady, ownTurnsUntilHint, type HintMode } from './shared/hints';
 import { isSameArticle, loadArticle, useArticle } from './lib/articles';
 
 type Phase = 'settings' | 'handoff' | 'history' | 'setup' | 'confirm' | 'playing' | 'won' | 'online_setup' | 'online_waiting' | 'inspector' | 'result';
@@ -46,13 +47,11 @@ interface SavedGame {
   turnHistory: string[];
   globalHistory: HistoryEntry[];
   timeLeft: number;
-  hintLimit?: number;
+  hintMode?: HintMode;
   openGoals?: boolean;
-  hintsUsed?: [number, number];
-  hintTurn?: number;
+  hintLast?: [number, number];
 }
 const SAVE_KEY = 'wiki_soccer_save';
-const HINT_LIMIT = 2; // 1試合で1人が使えるヒントの初期値
 const LEVEL_KEY = 'wiki_soccer_level';
 const RECENT_KEY = 'wiki_soccer_recent_goals';
 const RECORDS_KEY = 'wiki_soccer_past_records';
@@ -98,10 +97,9 @@ export default function App() {
   };
   // 自動出題か、自分たちでゴールを入力するか
   const [goalMode, setGoalMode] = useState<'auto' | 'manual'>('auto');
-  const [hintLimit, setHintLimit] = useState(HINT_LIMIT);
+  const [hintMode, setHintMode] = useState<HintMode>('recharge');
   const [openGoals, setOpenGoals] = useState(false); // お互いのゴールが見えるモード
-  const [hintsUsed, setHintsUsed] = useState<[number, number]>([0, 0]);
-  const [hintTurn, setHintTurn] = useState(0); // 最後にヒントを使ったターン
+  const [hintLast, setHintLast] = useState<[number, number]>([0, 0]); // 各プレイヤーが最後にヒントを使ったターン
   const [hintNote, setHintNote] = useState<string[] | null>(null);
   const [showHint, setShowHint] = useState(false);
   const [fetchingPair, setFetchingPair] = useState(false);
@@ -152,8 +150,8 @@ export default function App() {
     player === 1 ? isSameArticle(title, p1Target, p1Info) : isSameArticle(title, p2Target, p2Info);
 
   // オンラインの部屋主は、対戦相手がそろった時点でお題を自動で引く
-  const hintRef = useRef({ limit: hintLimit, used: hintsUsed, openGoals });
-  hintRef.current = { limit: hintLimit, used: hintsUsed, openGoals };
+  const hintRef = useRef({ mode: hintMode, last: hintLast, openGoals });
+  hintRef.current = { mode: hintMode, last: hintLast, openGoals };
 
   // socketハンドラ等の長寿命クロージャから最新状態を読むためのミラー
   const latest = useRef({
@@ -203,15 +201,14 @@ export default function App() {
       if (state.movesPhaseN !== undefined) setMovesPhaseN(state.movesPhaseN);
       if (state.turnTimeLimit !== undefined) setTurnTimeLimit(state.turnTimeLimit);
       if (state.moveTimeLimit !== undefined) setMoveTimeLimit(state.moveTimeLimit);
-      if (state.hintLimit !== undefined) setHintLimit(state.hintLimit);
+      if (state.hintMode !== undefined) setHintMode(state.hintMode);
       if (state.openGoals !== undefined) setOpenGoals(!!state.openGoals);
-      if (state.hintTurn !== undefined) setHintTurn(state.hintTurn);
-      if (state.hintsUsed !== undefined) {
-        const [a, b] = hintRef.current.used;
-        const [na, nb] = state.hintsUsed as [number, number];
+      if (state.hintLast !== undefined) {
+        const [a, b] = hintRef.current.last;
+        const [na, nb] = state.hintLast as [number, number];
         // 途中参加の一括同期では出さず、相手がいま使ったときだけ知らせる
         if (state.phase === undefined && (na > a || nb > b)) showToast(`Player ${na > a ? 1 : 2} がヒントを使いました`);
-        setHintsUsed([na, nb]);
+        setHintLast([na, nb]);
       }
       // ペア抽選値は先に適用し、個別編集(p1Target等)は後に適用＝新しい方が勝つ。
       // サーバー側で無効化された席のエントリは undefined になるため各フィールドを確認
@@ -368,8 +365,7 @@ export default function App() {
     setTurnCount(1);
     setCurrentPlayer(1);
     setTimeLeft(0);
-    setHintsUsed([0, 0]);
-    setHintTurn(0);
+    setHintLast([0, 0]);
     setHintNote(null);
   };
 
@@ -392,7 +388,7 @@ export default function App() {
     setMovesPhaseN(2);
     setTurnTimeLimit(0);
     setMoveTimeLimit(0);
-    setHintLimit(HINT_LIMIT);
+    setHintMode('recharge');
     setOpenGoals(false);
     setGoalMode('auto');
     setPhase('settings');
@@ -513,7 +509,7 @@ export default function App() {
             movesPhaseN: cur.movesPhaseN,
             turnTimeLimit: cur.turnTimeLimit,
             moveTimeLimit: cur.moveTimeLimit,
-            hintLimit: hintRef.current.limit,
+            hintMode: hintRef.current.mode,
             openGoals: hintRef.current.openGoals,
             phase: 'setup',
             p1Ready: false,
@@ -796,8 +792,7 @@ export default function App() {
       setTurnHistory([startPage]);
       setCurrentPlayer(1);
       setTurnCount(1);
-      setHintsUsed([0, 0]);
-      setHintTurn(0);
+      setHintLast([0, 0]);
       setHintNote(null);
       setMovesMade(0);
       setWinner(null);
@@ -814,10 +809,9 @@ export default function App() {
         winner: null,
         timeLeft: initialTimeLeft,
         phase: 'playing',
-        hintLimit,
+        hintMode,
         openGoals,
-        hintsUsed: [0, 0],
-        hintTurn: 0,
+        hintLast: [0, 0],
         // pairTargets経由で共有しておくと、途中復帰したプレイヤーが
         // 自分のゴールも正しく復元できる（単独キーは自分の入力欄を守るためフィルタされる）
         pairTargets: { a: p1Target, b: p2Target },
@@ -833,12 +827,11 @@ export default function App() {
 
   /** ヒントを1回ぶん使ったことにする。内容は相手に送らず、使った事実だけを共有する */
   const spendHint = (note: string[] | null) => {
-    if (hintTurn === turnCount) return;
-    const used: [number, number] = currentPlayer === 1 ? [hintsUsed[0] + 1, hintsUsed[1]] : [hintsUsed[0], hintsUsed[1] + 1];
-    setHintsUsed(used);
-    setHintTurn(turnCount);
+    if (!hintReady(hintMode, hintLast[currentPlayer - 1], turnCount)) return;
+    const last: [number, number] = currentPlayer === 1 ? [turnCount, hintLast[1]] : [hintLast[0], turnCount];
+    setHintLast(last);
     setHintNote(note);
-    emitStateUpdate({ hintsUsed: used, hintTurn: turnCount });
+    emitStateUpdate({ hintLast: last });
   };
 
   const finishGame = (won: 1 | 2, history: HistoryEntry[], page: string) => {
@@ -948,7 +941,7 @@ export default function App() {
         }
       } else if (e.data.type === 'HINT_RESULT') {
         setShowHint(false);
-        if (!e.data.title) showToast('ページの中にリンクが見つかりませんでした（回数は減りません）');
+        if (!e.data.title) showToast('ページの中にリンクが見つかりませんでした（使ったことにはなりません）');
         else spendHint(null);
         if (!e.data.title) return;
         showToast(`光っている「${e.data.label || e.data.title}」が近道です`);
@@ -981,7 +974,7 @@ export default function App() {
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [movesMade, maxMoves, currentTarget, currentPlayer, phase, isOnline, myPlayerNum, socket, roomId, currentPage, isSuspended, peerLeft, globalHistory, turnHistory, p1Info, p2Info, hintsUsed, hintTurn, turnCount]);
+  }, [movesMade, maxMoves, currentTarget, currentPlayer, phase, isOnline, myPlayerNum, socket, roomId, currentPage, isSuspended, peerLeft, globalHistory, turnHistory, p1Info, p2Info, hintMode, hintLast, turnCount]);
 
   const handleEndTurn = () => {
     isFiringRandomMove.current = false;
@@ -1125,10 +1118,9 @@ export default function App() {
       turnHistory,
       globalHistory,
       timeLeft,
-      hintLimit,
+      hintMode,
       openGoals,
-      hintsUsed,
-      hintTurn
+      hintLast
     };
     localStorage.setItem(SAVE_KEY, JSON.stringify(stateToSave));
     setHasSaveData(true);
@@ -1166,10 +1158,9 @@ export default function App() {
         setTurnHistory(state.turnHistory);
         setGlobalHistory((state.globalHistory || []).map(entry => typeof entry === 'string' ? { title: entry, player: 1 } : entry));
         setTimeLeft(state.timeLeft);
-        setHintLimit(state.hintLimit ?? HINT_LIMIT);
+        setHintMode(state.hintMode ?? 'recharge');
         setOpenGoals(state.openGoals ?? false);
-        setHintsUsed(state.hintsUsed ?? [0, 0]);
-        setHintTurn(state.hintTurn ?? 0);
+        setHintLast(state.hintLast ?? [0, 0]);
         setNavCounter(c => c + 1);
         setPhase(state.phase);
       } catch(e) {
@@ -1348,11 +1339,11 @@ export default function App() {
             <label className="flex items-center justify-between text-sm font-bold text-gray-700">
               ヒント（1人あたり）
               <select
-                value={hintLimit}
-                onChange={e => setHintLimit(Number(e.target.value))}
+                value={hintMode}
+                onChange={e => setHintMode(e.target.value as HintMode)}
                 className="px-3 py-2 border border-gray-300 rounded-lg bg-white font-medium"
               >
-                {[0, 1, 2, 3].map(n => <option key={n} value={n}>{n === 0 ? 'なし' : `${n}回`}</option>)}
+                {HINT_MODES.map(([m, label]) => <option key={m} value={m}>{label}</option>)}
               </select>
             </label>
       </HomeScreen>
@@ -1895,12 +1886,12 @@ emitStateUpdate({
                 <LogOut className="w-4 h-4" /> <span className="hidden sm:inline">退出</span>
               </button>
             )}
-            {hintLimit > 0 && isMyTurn && !isSpectator && !isSuspended && phase === 'playing' && (
+            {hintMode !== 'off' && isMyTurn && !isSpectator && !isSuspended && phase === 'playing' && (
               <button
                 onClick={() => setShowHint(v => !v)}
-                className="px-3 py-2 flex items-center gap-1.5 text-sm font-bold rounded-lg bg-amber-500 hover:bg-amber-600 text-white"
+                className={`px-3 py-2 flex items-center gap-1.5 text-sm font-bold rounded-lg ${hintReady(hintMode, hintLast[currentPlayer - 1], turnCount) ? 'bg-amber-500 hover:bg-amber-600 text-white' : 'bg-gray-100 text-gray-500'}`}
               >
-                <Lightbulb className="w-4 h-4" /> ヒント{Math.max(0, hintLimit - hintsUsed[currentPlayer - 1])}
+                <Lightbulb className="w-4 h-4" /> ヒント
               </button>
             )}
             {isMyTurn && !isSuspended && (
@@ -2136,8 +2127,8 @@ emitStateUpdate({
             page={currentPage}
             goal={currentTarget}
             secret={!isOnline && !openGoals}
-            remaining={Math.max(0, hintLimit - hintsUsed[currentPlayer - 1])}
-            usedThisTurn={hintTurn === turnCount}
+            waitTurns={ownTurnsUntilHint(hintMode, hintLast[currentPlayer - 1], turnCount)}
+            rule={hintMode === 'once' ? '1試合に1回だけ' : '使うと、しばらく使えなくなります'}
             note={hintNote}
             onSpend={spendHint}
             onMessage={showToast}
