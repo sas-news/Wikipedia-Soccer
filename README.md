@@ -99,6 +99,10 @@ React 19 / TypeScript / Tailwind CSS / Vite / Express / Socket.io
 
 [DEPLOY.md](DEPLOY.md) を参照。Render無料枠 + `render.yaml` Blueprint。
 
+## ライセンス
+
+コードは [MIT License](LICENSE) です。ウィキペディアの記事と画像には、それぞれのライセンスが適用されます。
+
 ## クレジット
 
 - ゲーム内の記事本文は[ウィキペディア日本語版](https://ja.wikipedia.org/)のもので、[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja) などで提供されています
